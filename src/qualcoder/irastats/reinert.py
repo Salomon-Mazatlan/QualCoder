@@ -331,7 +331,7 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
     for j, cls_id in enumerate(class_of_uci):
         agg[:, col_index[str(cls_id)]] += dense[:, j]
     ca = correspondence_analysis(sparse.csr_matrix(agg), row_labels=forms,
-                                 col_labels=[f"{_('Class')} {c['id']}" for c in classes])
+                                 col_labels=[_("Class") + f" {c['id']}" for c in classes])
 
     return {
         "n_classes": len(classes),
@@ -412,7 +412,7 @@ def draw_dendrogram(result: dict, figsize=(10, 7), top_forms: int = 5):
         positive = [p for p in cls["profile"] if p["valeur"] > 0]
         shown = positive[:top_forms] if positive else cls["profile"][:top_forms]
         # horizontal block under the class label, as in the IRaMuTeQ dendrogram
-        label = (f"{_('Class')} {cls['id']} ({cls['size']} " + _("initial context units") + ")\n"
+        label = (_("Class") + f" {cls['id']} ({cls['size']} " + _("initial context units") + ")\n"
                  + "\n".join(str(p["forme"])[:30] for p in shown))
         ax.annotate(label, (x, 0.0), fontsize=8, rotation=0, ha="center", va="top",
                     color=color_of(leaf), annotation_clip=False)

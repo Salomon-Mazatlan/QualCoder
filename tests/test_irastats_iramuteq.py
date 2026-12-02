@@ -16,7 +16,10 @@ from qualcoder.irastats.corpus import (
     parse_iramuteq,
     segment_to_iramuteq,
 )
-from test_irastats_corpus import make_conn
+try:
+    from test_irastats_corpus import make_conn  # unittest discover, pytest
+except ImportError:
+    from tests.test_irastats_corpus import make_conn  # python -m unittest tests.<module>
 
 
 class TestToken(unittest.TestCase):

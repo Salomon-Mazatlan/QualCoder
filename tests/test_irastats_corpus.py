@@ -168,6 +168,14 @@ class TestBuildCaseSegments(unittest.TestCase):
         self.assertEqual(segments[0]["variables"]["case:sexe"], "M")
         self.assertEqual(segments[0]["variables"]["file:lang"], "fr")
 
+    def test_overlapping_ranges_of_one_case_are_merged(self):
+        self.conn.execute("INSERT INTO case_text VALUES (3, 2, 1, 20, 29)")
+        self.conn.execute("INSERT INTO case_text VALUES (4, 1, 1, 10, 25)")
+        segments = build_case_segments(self.conn, [1, 2])
+        self.assertEqual([(s["case"], s["pos0"], s["pos1"]) for s in segments],
+                         [("caseA", 0, 25), ("caseB", 15, 29)])
+        self.assertEqual(segments[1]["text"], "le chien dort.")
+
     def test_case_texts_file_filter_and_empty_selection(self):
         self.assertEqual(build_case_segments(self.conn, [1, 2], file_ids=[2]), [])
         self.assertEqual(build_case_segments(self.conn, []), [])

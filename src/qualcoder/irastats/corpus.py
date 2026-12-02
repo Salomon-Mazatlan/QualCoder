@@ -236,10 +236,18 @@ def build_case_segments(conn, case_ids: list, file_ids: Optional[list] = None) -
     if file_ids:
         sql += f" and source.id in ({_in_clause(file_ids)}) "
         params += list(file_ids)
-    sql += " order by lower(cases.name), lower(source.name), case_text.pos0"
+    sql += " order by lower(cases.name), cases.caseid, lower(source.name), source.id, case_text.pos0, case_text.pos1"
     cur.execute(sql, params)
-    segments = []
+    # merge overlapping ranges of the same case in the same file, so no text is counted twice
+    ranges = []
     for caseid, casename, fid, filename, fulltext, pos0, pos1 in cur.fetchall():
+        previous = ranges[-1] if ranges else None
+        if previous and previous[0] == caseid and previous[2] == fid and pos0 < previous[6]:
+            previous[6] = max(previous[6], pos1)
+            continue
+        ranges.append([caseid, casename, fid, filename, fulltext, pos0, pos1])
+    segments = []
+    for caseid, casename, fid, filename, fulltext, pos0, pos1 in ranges:
         text = fulltext[pos0:pos1]
         if not text.strip():
             continue

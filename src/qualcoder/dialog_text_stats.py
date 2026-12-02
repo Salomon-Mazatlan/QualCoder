@@ -165,11 +165,21 @@ class DialogTextStats(QtWidgets.QDialog):
 
         if source is self or not isinstance(tables, list):
             return
-        watched_tables = {"source", "code_name", "code_text", "cases", "case_text", "attribute", "attribute_type"}
-        if watched_tables.isdisjoint(tables):
+        document_tables = {"source", "attribute", "attribute_type"}
+        corpus_tables = set(document_tables)
+        if self.code_ids:
+            corpus_tables |= {"code_name", "code_text", "cases", "case_text"}
+        elif self.case_ids:
+            corpus_tables |= {"cases", "case_text"}
+        changed = set(tables)
+        if corpus_tables.isdisjoint(changed):
             return
-        self._result_settings.clear()
         self.segments = []
+        bertopic_on_documents = self.comboBox_bertopic_unit.currentData() == "documents"
+        for name in list(self._result_settings):
+            if name == "bertopic" and bertopic_on_documents and document_tables.isdisjoint(changed):
+                continue  # whole documents do not depend on coding or cases
+            del self._result_settings[name]
 
     def _setup_icons(self):
         """qtawesome icons for the buttons. """
@@ -454,6 +464,9 @@ class DialogTextStats(QtWidgets.QDialog):
         else:
             self.coder_names = [row["name"] for row in selected]
         self._update_selection_label()
+        if self.coder_names and not self.code_ids:
+            Message(self.app, _("Select coders"),
+                    _("The coder selection applies only when specific codes are selected.")).exec()
 
     def _update_selection_label(self):
         if self.code_ids:
@@ -497,14 +510,18 @@ class DialogTextStats(QtWidgets.QDialog):
             return False
         return True
 
-    def get_lexical_table(self, min_freq: int = 1):
+    def get_lexical_table(self, min_freq: int = 1, variable_combo=None):
         """ Build (or rebuild) the lexical table from the current corpus and
         normalisation parameters. Sets self.lexical_table. The segments are
         rebuilt from the database on every call, so that changing the corpus
         parameters (language, stemming, selection) and pressing Calculate is
-        always taken into account. """
+        always taken into account. variable_combo: the partition variable combo
+        of the running analysis, whose reset is shown in a message. """
 
         if not self.get_segments():
+            return None
+        if not self.segments:
+            Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
             return None
         try:
             self.lexical_table = build_lexical_table(
@@ -517,14 +534,16 @@ class DialogTextStats(QtWidgets.QDialog):
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
             return None
-        self._refresh_variable_combos()
+        self._refresh_variable_combos(variable_combo)
         return self.lexical_table
 
-    def _refresh_variable_combos(self):
+    def _refresh_variable_combos(self, variable_combo=None):
         """ Refill the partition variable combos after a corpus rebuild, keeping
-        the current selection when it still exists, and warn when it does not. """
+        the current selection when it still exists. A reset variable is logged,
+        and shown in a message when it belongs to variable_combo. """
 
         missing = set()
+        missing_in_running_analysis = False
         for name in ("comboBox_stats_variable", "comboBox_ca_variable",
                      "comboBox_bertopic_variable"):
             combo = getattr(self, name, None)
@@ -540,11 +559,13 @@ class DialogTextStats(QtWidgets.QDialog):
                     combo.setCurrentIndex(index)
                 else:
                     missing.add(current)
+                    missing_in_running_analysis = missing_in_running_analysis or combo is variable_combo
         if missing:
             msg = _("The selected partition variable is not in the current corpus and was reset: ") \
                 + ", ".join(sorted(missing))
             self.parent_textEdit.append(msg)
-            Message(self.app, _("Partition variable"), msg).exec()
+            if missing_in_running_analysis:
+                Message(self.app, _("Partition variable"), msg).exec()
 
     def build_corpus(self):
         """ Build the corpus, show a preview and the corpus size. """
@@ -606,11 +627,11 @@ class DialogTextStats(QtWidgets.QDialog):
 
     @staticmethod
     def _class_label(class_id) -> str:
-        return f"{_('Class')} {class_id}"
+        return _("Class") + f" {class_id}"
 
     @staticmethod
     def _topic_label(topic_id) -> str:
-        return f"{_('Topic')} {topic_id}"
+        return _("Topic") + f" {topic_id}"
 
     # --- Background calculations ---
 
@@ -626,10 +647,12 @@ class DialogTextStats(QtWidgets.QDialog):
             raise BackgroundCancelled()
         outcome = {}
         loop = QtCore.QEventLoop()
-        relay = _BackgroundRelay()
+        # owned by the dialog, so it is never deleted from the worker thread
+        relay = _BackgroundRelay(self)
 
         def store_outcome(result, exception):
             self._background_running = False
+            relay.deleteLater()
             if exception is not None:
                 outcome["error"] = exception
             else:
@@ -642,7 +665,10 @@ class DialogTextStats(QtWidgets.QDialog):
                 result, exception = function(), None
             except BaseException as err:
                 result, exception = None, err
-            relay.done.emit(result, exception)
+            try:
+                relay.done.emit(result, exception)
+            except RuntimeError:
+                pass  # dialog closed after the calculation was cancelled
 
         relay.done.connect(store_outcome)
         progress = QtWidgets.QProgressDialog(message, _("Cancel"), 0, 0, self)
@@ -669,7 +695,8 @@ class DialogTextStats(QtWidgets.QDialog):
     # --- Settings each result depends on ---
 
     def _corpus_settings(self) -> tuple:
-        return (tuple(self.file_ids), tuple(self.case_ids), tuple(self.code_ids), tuple(self.coder_names),
+        coders = tuple(self.coder_names) if self.code_ids else ()  # coders only filter coded texts
+        return (tuple(self.file_ids), tuple(self.case_ids), tuple(self.code_ids), coders,
                 self.comboBox_language.currentText(), self.checkBox_stem.isChecked())
 
     def _statistics_settings(self) -> tuple:
@@ -697,7 +724,11 @@ class DialogTextStats(QtWidgets.QDialog):
     def _bertopic_settings(self) -> tuple:
         unit = self.comboBox_bertopic_unit.currentData()
         uci_size = self.spinBox_reinert_size.value() if unit == "uci" else None
-        return self._corpus_settings() + (unit, uci_size,
+        if unit == "documents":  # whole documents only depend on the file selection
+            corpus = (tuple(self.file_ids), self.comboBox_language.currentText(), self.checkBox_stem.isChecked())
+        else:
+            corpus = self._corpus_settings()
+        return corpus + (unit, uci_size,
                                           self.comboBox_bertopic_model.currentText().strip(),
                                           self.spinBox_bertopic_min_size.value(),
                                           self.spinBox_bertopic_top_words.value())
@@ -742,7 +773,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self._result_settings.pop("statistics", None)
         self.textBrowser_stats.clear()
         min_freq = self.spinBox_stats_min_freq.value()
-        table = self.get_lexical_table(min_freq=min_freq)
+        table = self.get_lexical_table(min_freq=min_freq, variable_combo=self.comboBox_stats_variable)
         if table is None:
             return False
         # read after the rebuild: the variable combo may have been refilled
@@ -914,7 +945,8 @@ class DialogTextStats(QtWidgets.QDialog):
         Returns True on success. """
 
         self._clear_ca_result()
-        table = self.get_lexical_table(min_freq=self.spinBox_graph_min_freq.value())
+        table = self.get_lexical_table(min_freq=self.spinBox_graph_min_freq.value(),
+                                       variable_combo=self.comboBox_ca_variable)
         if table is None:
             return False
         settings = self._ca_settings()
@@ -926,7 +958,7 @@ class DialogTextStats(QtWidgets.QDialog):
             if variable == "__segments__":
                 matrix = table.active_matrix
                 row_labels = list(table.active_forms)
-                col_labels = [f"{_('seg')}{i + 1}" for i in range(matrix.shape[1])]
+                col_labels = [_("seg") + str(i + 1) for i in range(matrix.shape[1])]
             else:
                 row_labels, col_labels, matrix = lexical_table_by_variable(table, variable)
             result = correspondence_analysis(matrix, row_labels=row_labels, col_labels=col_labels)
@@ -1269,6 +1301,11 @@ class DialogTextStats(QtWidgets.QDialog):
         if self.bertopic_distribution is None:
             Message(self.app, _("No variable"), _("Select a partition variable")).exec()
             return False
+        if not self.bertopic_distribution[0]:
+            Message(self.app, _("Partition variable"),
+                    _("The selected variable has no values in the analysed units: ")
+                    + self.bertopic_distribution_variable).exec()
+            return False
         return True
 
     def show_bertopic_chart(self):
@@ -1357,7 +1394,7 @@ class DialogTextStats(QtWidgets.QDialog):
         if communities:
             info += " | " + _("Communities: ") + str(len(communities))
             for i, community in enumerate(communities):
-                lines.append(f"{_('Community')} {i + 1}: " + ", ".join(sorted(community)))
+                lines.append(_("Community") + f" {i + 1}: " + ", ".join(sorted(community)))
         self.textBrowser_sim.setPlainText("\n".join(lines))
         self.label_sim_info.setText(info)
         # refill the halo combo with the graph forms, keeping the current selection if possible

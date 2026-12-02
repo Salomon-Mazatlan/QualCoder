@@ -277,7 +277,7 @@ def plot_topic_sizes(result: dict, figsize=(9, 5)):
     if not topics:
         ax.set_title(_("BERTopic: no topics"))
         return fig
-    names = [f"{_('Topic')} {t['topic']}" for t in topics]
+    names = [_("Topic") + f" {t['topic']}" for t in topics]
     sizes = [t["size"] for t in topics]
     ax.bar(names, sizes, color="#22a7f0", edgecolor="#115f9a")
     ax.set_ylabel(_("Documents"))
@@ -334,7 +334,7 @@ def plot_topic_distribution(modalities, topic_ids, counts, figsize=(10, 6)):
         return fig
     bottoms = np.zeros(len(modalities))
     for j, topic in enumerate(topic_ids):
-        ax.bar(modalities, counts[:, j], bottom=bottoms, label=f"{_('Topic')} {topic}",
+        ax.bar(modalities, counts[:, j], bottom=bottoms, label=_("Topic") + f" {topic}",
                color=TOPIC_PALETTE[j % len(TOPIC_PALETTE)], edgecolor="white", linewidth=0.4)
         bottoms += counts[:, j]
     ax.set_ylabel(_("Documents"))

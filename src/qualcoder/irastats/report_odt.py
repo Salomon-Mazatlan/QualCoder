@@ -89,8 +89,8 @@ def descstats_odt(stats: dict, variable: str = None, specificities: list = None,
                    variable_rows(stats))
     if variable and specificities is not None:
         doc.text.addElement(H(outlinelevel=2, text=_("Specificities (chi-square)")))
-        doc.text.addElement(P(text=f"{_('Partition variable')}: {variable} - "
-                                   f"{_('probability threshold')}: {p_threshold}"))
+        doc.text.addElement(P(text=_("Partition variable") + f": {variable} - "
+                                   + _("probability threshold") + f": {p_threshold}"))
         if specificities:
             _add_table(doc, [_("Form"), _("Category"), _("Count"), _("Expected count"),
                              "chi2", _("Signed value"), "p"], specificity_rows(specificities))

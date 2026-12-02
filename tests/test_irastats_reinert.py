@@ -34,6 +34,9 @@ class TestSplitUci(unittest.TestCase):
         self.assertEqual(split_uci(text, size=5), ["¿Dónde estás?", "No sé, quizá en casa.", "Adiós."])
         self.assertEqual(split_uci(text, size=3), ["¿Dónde estás?", "No sé, quizá", "en casa.", "Adiós."])
 
+    def test_windows_line_endings(self):
+        self.assertEqual(split_uci("uno dos.\r\ntres cuatro.\r\n", size=2), ["uno dos.", "tres cuatro."])
+
     def test_long_sentence_hard_cut(self):
         text = " ".join(f"w{i}" for i in range(10)) + "."
         ucis = split_uci(text, size=4)
