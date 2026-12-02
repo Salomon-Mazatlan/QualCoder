@@ -7,9 +7,11 @@ import unittest
 
 from qualcoder.irastats.corpus import (
     available_variables,
+    build_case_segments,
     build_coded_segments,
     build_document_segments,
     build_segments,
+    count_overlapping_segments,
     variable_values,
 )
 
@@ -106,6 +108,19 @@ class TestBuildCodedSegments(unittest.TestCase):
         segments = build_coded_segments(self.conn, owner="nobody")
         self.assertEqual(segments, [])
 
+    def test_owner_list_filter(self):
+        self.conn.execute("INSERT INTO code_text VALUES (4, 1, 1, 'le chien dort', 15, 28, 'ann')")
+        self.assertEqual(len(build_coded_segments(self.conn)), 3)
+        segments = build_coded_segments(self.conn, owner=["ann"])
+        self.assertEqual([s["text"] for s in segments], ["le chien dort"])
+        self.assertEqual(len(build_coded_segments(self.conn, owner=["ann", "bob"])), 3)
+
+    def test_same_span_by_two_coders_listed_once(self):
+        self.conn.execute("INSERT INTO code_text VALUES (4, 1, 1, 'le chat mange', 0, 14, 'ann')")
+        segments = build_coded_segments(self.conn)
+        self.assertEqual(len(segments), 2)
+        self.assertEqual(sorted(segments[0]["codes"]), ["alpha", "beta"])
+
 
 class TestBuildDocumentSegments(unittest.TestCase):
 
@@ -133,6 +148,42 @@ class TestBuildDocumentSegments(unittest.TestCase):
         all_segments = build_segments(self.conn, include_documents=True)
         self.assertEqual(len(all_segments), 4)
         self.assertEqual({s["kind"] for s in all_segments}, {"coded", "document"})
+
+
+class TestBuildCaseSegments(unittest.TestCase):
+
+    def setUp(self):
+        self.conn = make_conn()
+        self.conn.execute("UPDATE case_text SET pos0 = 15, pos1 = 29 WHERE id = 2")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_case_texts(self):
+        segments = build_case_segments(self.conn, [2])
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0]["kind"], "case")
+        self.assertEqual(segments[0]["text"], "le chien dort.")
+        self.assertEqual(segments[0]["variables"]["case"], "caseB")
+        self.assertEqual(segments[0]["variables"]["case:sexe"], "M")
+        self.assertEqual(segments[0]["variables"]["file:lang"], "fr")
+
+    def test_case_texts_file_filter_and_empty_selection(self):
+        self.assertEqual(build_case_segments(self.conn, [1, 2], file_ids=[2]), [])
+        self.assertEqual(build_case_segments(self.conn, []), [])
+
+
+class TestOverlappingSegments(unittest.TestCase):
+
+    def test_count(self):
+        segments = [
+            {"fid": 1, "pos0": 0, "pos1": 10},
+            {"fid": 1, "pos0": 5, "pos1": 8},
+            {"fid": 1, "pos0": 10, "pos1": 20},
+            {"fid": 2, "pos0": 5, "pos1": 8},
+        ]
+        self.assertEqual(count_overlapping_segments(segments), 2)
+        self.assertEqual(count_overlapping_segments([]), 0)
 
 
 class TestVariables(unittest.TestCase):

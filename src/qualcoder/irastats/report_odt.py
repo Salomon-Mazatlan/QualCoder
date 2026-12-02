@@ -54,16 +54,18 @@ def _add_table(doc, headers: list, rows: list):
     doc.text.addElement(table)
 
 
-def descstats_odt(stats: dict, variable: str = None):
+def descstats_odt(stats: dict, variable: str = None, specificities: list = None,
+                  p_threshold: float = 0.05):
     """Build an ODT document of the descending statistics (IRaMuTeQ "rapport
-    descendant"): summary measures, frequency table, hapax and the breakdown by
-    the partition variable when given. Returns the OpenDocumentText object
-    (call .save(filepath) on it). """
+    descendant"): summary measures, frequency table, hapax, the breakdown by
+    the partition variable and its chi-square specificities when given.
+    Returns the OpenDocumentText object (call .save(filepath) on it). """
 
     from odf.opendocument import OpenDocumentText
     from odf.text import H, P
 
     from .descstats import frequency_rows, hapax_rows, variable_rows
+    from .specificites import specificity_rows
 
     doc = OpenDocumentText()
     doc.text.addElement(H(outlinelevel=1, text=_("Text statistics")))
@@ -83,7 +85,16 @@ def descstats_odt(stats: dict, variable: str = None):
         _add_table(doc, [_("Form"), _("Frequency")], hapax_rows(stats))
     if variable and stats["by_variable"]:
         doc.text.addElement(H(outlinelevel=2, text=_("Breakdown by variable") + f": {variable}"))
-        _add_table(doc, [_("Modality"), _("Segments"), _("Occurrences"), _("Distinct forms")],
+        _add_table(doc, [_("Category"), _("Segments"), _("Occurrences"), _("Distinct forms")],
                    variable_rows(stats))
+    if variable and specificities is not None:
+        doc.text.addElement(H(outlinelevel=2, text=_("Specificities (chi-square)")))
+        doc.text.addElement(P(text=f"{_('Partition variable')}: {variable} - "
+                                   f"{_('probability threshold')}: {p_threshold}"))
+        if specificities:
+            _add_table(doc, [_("Form"), _("Category"), _("Count"), _("Expected count"),
+                             "chi2", _("Signed value"), "p"], specificity_rows(specificities))
+        else:
+            doc.text.addElement(P(text=_("No form reaches the probability threshold.")))
     doc.text.addElement(P(text=""))
     return doc

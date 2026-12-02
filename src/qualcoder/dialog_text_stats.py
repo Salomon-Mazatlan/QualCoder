@@ -33,9 +33,11 @@ from .helpers import ExportDirectoryPathDialog, Message
 from .information import DialogInformation, lexicometry_information
 from .irastats import (
     available_variables,
+    build_case_segments,
     build_document_segments,
     build_lexical_table,
     build_segments,
+    count_overlapping_segments,
     descendant_statistics,
     export_iramuteq,
     frequency_rows,
@@ -55,7 +57,7 @@ from .topic_model import (
     plot_topic_sizes,
     topic_by_variable,
 )
-from .irastats.report_html import descstats_html, specificites_html, statistics_html
+from .irastats.report_html import specificites_html, statistics_html
 from .irastats.report_odt import descstats_odt
 from .select_items import DialogSelectItems
 
@@ -73,6 +75,9 @@ class DialogTextStats(QtWidgets.QDialog):
     a GUI. The UI is defined in src/GUI_UIs/ui_dialog_text_stats.ui (compiled to
     qualcoder/GUI/ui_dialog_text_stats.py with pyuic6, as the other dialogs); only the
     dynamic parts (icons, combo contents, signal connections) are set in code.
+
+    Each result is stored with the settings it was computed with; exports, charts
+    and pop-out windows recompute it when the settings have changed since.
     """
 
     def __init__(self, app, parent_textedit):
@@ -83,18 +88,26 @@ class DialogTextStats(QtWidgets.QDialog):
         self.file_ids = []
         self.case_ids = []
         self.code_ids = []
+        self.coder_names = []
         self.segments = []
         self.lexical_table = None
         self.descstats = None
         self.specificites_results = None
+        self.statistics_variable = None
+        self.statistics_p_threshold = 0.05
         self.ca_result = None
         self.ca_figure = None
         self.reinert_result = None
         self.bertopic_result = None
         self.bertopic_distribution = None
+        self.bertopic_distribution_variable = None
+        self._bertopic_segment_variables = []
         self.similarity_graph = None
         self.similarity_figure = None
         self.similarity_communities = []
+        self.similarity_halo = None
+        # settings each stored result was computed with, keyed by result name
+        self._result_settings = {}
 
         self.ui = Ui_DialogTextStats()
         self.ui.setupUi(self)
@@ -124,6 +137,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self._reinert_ca_canvas = None
         self._topics_canvas = None
         self._topics_dist_canvas = None
+        self._reinert_ca_figure = None
         self._popout_dialogs = []
         self._icon_only_buttons()
         # embedded in the Reports tab: do not force the main window minimum size
@@ -138,6 +152,7 @@ class DialogTextStats(QtWidgets.QDialog):
             "pushButton_select_files": "mdi6.file-outline",
             "pushButton_select_cases": "mdi6.account-multiple",
             "pushButton_select_codes": "mdi6.text",
+            "pushButton_select_coders": "mdi6.account-edit-outline",
             "pushButton_build_corpus": "mdi6.play",
             "pushButton_export_iramuteq": "mdi6.export",
             "pushButton_descstats_run": "mdi6.play",
@@ -180,8 +195,7 @@ class DialogTextStats(QtWidgets.QDialog):
 
         self.comboBox_language.addItems(LANGUAGES)
         lang = self.app.settings.get("language", "en")
-        if lang in LANGUAGES:
-            self.comboBox_language.setCurrentText(lang)
+        self.comboBox_language.setCurrentText(lang if lang in LANGUAGES else "en")
         self.comboBox_sim_method.addItem(_("Jaccard index"), "jaccard")
         self.comboBox_sim_method.addItem("chi2", "chi2")
         self.comboBox_sim_halo.addItem("")
@@ -200,6 +214,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self.pushButton_select_files.clicked.connect(self.select_files)
         self.pushButton_select_cases.clicked.connect(self.select_cases)
         self.pushButton_select_codes.clicked.connect(self.select_codes)
+        self.pushButton_select_coders.clicked.connect(self.select_coders)
         self.pushButton_build_corpus.clicked.connect(self.build_corpus)
         self.pushButton_export_iramuteq.clicked.connect(self.export_iramuteq_dialog)
         self.pushButton_descstats_run.clicked.connect(self.run_statistics)
@@ -267,47 +282,45 @@ class DialogTextStats(QtWidgets.QDialog):
         """Open a figure in a separate non-blocking window (kept referenced). """
 
         dialog = DialogFigure(self.app, figure, title)
+        dialog.finished.connect(lambda _result, closed=dialog: self._forget_popout(closed))
         dialog.show()
         self._popout_dialogs.append(dialog)
 
+    def _forget_popout(self, dialog):
+        if dialog in self._popout_dialogs:
+            self._popout_dialogs.remove(dialog)
+
     def popout_similarity(self):
-        computed = self._compute_similarity()
-        if computed is None:
+        if not self._ensure_similarity_current():
             return
-        self._popout(computed[2], _("Similarity graph"))
+        self._popout(draw_similarity_graph(self.similarity_graph, halo=self.similarity_halo),
+                     _("Similarity graph"))
 
     def popout_ca(self):
-        computed = self._compute_ca()
-        if computed is None:
+        if not self._ensure_ca_current():
             return
-        self._popout(computed[1], _("Correspondence analysis"))
+        self._popout(plot_ca(self.ca_result, axes=(0, 1)), _("Correspondence analysis"))
 
     def popout_reinert_dendrogram(self):
-        if self.reinert_result is None:
-            self.run_reinert()
-        if self.reinert_result is None:
+        if not self._ensure_reinert_current():
             return
         self._popout(draw_dendrogram(self.reinert_result), _("Reinert classification dendrogram"))
 
     def popout_reinert_ca(self):
-        if self.reinert_result is None:
-            self.run_reinert()
-        if self.reinert_result is None:
+        if not self._ensure_reinert_current():
             return
         self._popout(plot_ca(self.reinert_result["ca"], axes=(0, 1)),
                       _("Reinert classification: correspondence analysis (forms x classes)"))
 
     def popout_topics_chart(self):
-        if self.bertopic_result is None:
-            self.run_bertopic()
-        if self.bertopic_result is None:
+        if not self._ensure_bertopic_current():
             return
         self._popout(plot_topic_sizes(self.bertopic_result), _("Topics") + ": " + _("topic sizes"))
 
     def popout_topics_distribution(self):
-        if self.bertopic_result is None:
-            self.run_bertopic()
-        if self.bertopic_result is None or self.bertopic_distribution is None:
+        if not self._ensure_bertopic_current():
+            return
+        if not self._ensure_bertopic_distribution_current():
             return
         modalities, topic_ids, counts = self.bertopic_distribution
         self._popout(plot_topic_distribution(modalities, topic_ids, counts),
@@ -389,28 +402,60 @@ class DialogTextStats(QtWidgets.QDialog):
             self.code_ids = [row["id"] for row in selected]
         self._update_selection_label()
 
+    def select_coders(self):
+        """ Restrict the coded texts to the selected coders. """
+
+        cur = self.app.conn.cursor()
+        cur.execute("select distinct owner from code_text where owner is not null order by lower(owner)")
+        coders = [{"id": row[0], "name": row[0]} for row in cur.fetchall()]
+        if not coders:
+            return
+        selection_list = [{"id": -1, "name": ""}] + coders
+        ui = DialogSelectItems(self.app, selection_list, _("Select coders"), "many",
+                               preselected=self.coder_names)
+        if not ui.exec():
+            return
+        selected = ui.get_selected()
+        if not selected or any(row["id"] == -1 for row in selected):
+            self.coder_names = []
+        else:
+            self.coder_names = [row["name"] for row in selected]
+        self._update_selection_label()
+
     def _update_selection_label(self):
-        parts = []
-        parts.append(_("Files: ") + (str(len(self.file_ids)) if self.file_ids else _("all")))
-        parts.append(_("Cases: ") + (str(len(self.case_ids)) if self.case_ids else _("all")))
-        parts.append(_("Codes: ") + (str(len(self.code_ids)) if self.code_ids else _("all (whole documents)")))
+        if self.code_ids:
+            codes_text = str(len(self.code_ids))
+        elif self.case_ids:
+            codes_text = _("all (case texts)")
+        else:
+            codes_text = _("all (whole documents)")
+        parts = [
+            _("Files: ") + (str(len(self.file_ids)) if self.file_ids else _("all")),
+            _("Cases: ") + (str(len(self.case_ids)) if self.case_ids else _("all")),
+            _("Codes: ") + codes_text,
+            _("Coders: ") + (str(len(self.coder_names)) if self.coder_names else _("all")),
+        ]
         self.label_selection.setText(" | ".join(parts))
 
     def get_segments(self) -> bool:
-        """ Build the segment list from the current selection. Sets self.segments. """
+        """ Build the segment list from the current selection. Sets self.segments.
+        Specific codes: their coded texts (filtered by files, cases and coders).
+        All codes with selected cases: the texts assigned to those cases.
+        Otherwise: the whole documents (filtered by files). """
 
         try:
             if self.code_ids:
-                # specific codes selected: only their coded texts
                 self.segments = build_segments(
                     self.app.conn,
                     file_ids=self.file_ids or None,
                     case_ids=self.case_ids or None,
                     code_ids=self.code_ids,
+                    owner=self.coder_names or None,
                 )
+            elif self.case_ids:
+                self.segments = build_case_segments(
+                    self.app.conn, self.case_ids, file_ids=self.file_ids or None)
             else:
-                # no code filter (all codes): the whole documents
-                # (only the file selection applies, not the case selection)
                 self.segments = build_document_segments(
                     self.app.conn, file_ids=self.file_ids or None)
         except Exception as err:
@@ -423,8 +468,8 @@ class DialogTextStats(QtWidgets.QDialog):
         """ Build (or rebuild) the lexical table from the current corpus and
         normalisation parameters. Sets self.lexical_table. The segments are
         rebuilt from the database on every call, so that changing the corpus
-        parameters (language, stopwords, stemming, whole documents, selection)
-        and pressing Calculate is always taken into account. """
+        parameters (language, stemming, selection) and pressing Calculate is
+        always taken into account. """
 
         if not self.get_segments():
             return None
@@ -483,8 +528,14 @@ class DialogTextStats(QtWidgets.QDialog):
             info += " | " + _("Forms: ") + str(len(table.forms)) \
                 + " | " + _("Active forms: ") + str(len(table.active_forms)) \
                 + " | " + _("Occurrences: ") + str(int(table.matrix.sum()))
+        overlapping = count_overlapping_segments(self.segments) if self.code_ids else 0
+        if overlapping:
+            info += " | " + _("Overlapping segments: ") + str(overlapping)
         self.label_corpus_info.setText(info)
         msg = _("Corpus built: ") + info
+        if overlapping:
+            msg += "\n" + _("Some coded segments overlap: the words they share are counted once per segment. "
+                            "Select specific coders or non-overlapping codes to avoid it.")
         self.parent_textEdit.append(msg)
 
     def available_variables(self):
@@ -502,40 +553,112 @@ class DialogTextStats(QtWidgets.QDialog):
         for variable in self.available_variables():
             combo.addItem(variable, variable)
 
-    def run_descstats(self) -> bool:
-        """ Compute and store the descending statistics. Returns True on success. """
+    # --- Settings each result depends on ---
 
-        table = self.get_lexical_table(min_freq=self.spinBox_stats_min_freq.value())
+    def _corpus_settings(self) -> tuple:
+        return (tuple(self.file_ids), tuple(self.case_ids), tuple(self.code_ids), tuple(self.coder_names),
+                self.comboBox_language.currentText(), self.checkBox_stem.isChecked())
+
+    def _statistics_settings(self) -> tuple:
+        return self._corpus_settings() + (self.spinBox_stats_min_freq.value(),
+                                          self.comboBox_stats_variable.currentData() or None,
+                                          self.doubleSpinBox_spec_p.value())
+
+    def _ca_settings(self) -> tuple:
+        return self._corpus_settings() + (self.spinBox_graph_min_freq.value(),
+                                          self.comboBox_ca_variable.currentData() or None)
+
+    def _similarity_settings(self) -> tuple:
+        return self._corpus_settings() + (self.spinBox_graph_min_freq.value(),
+                                          self.comboBox_sim_method.currentData(),
+                                          self.doubleSpinBox_sim_threshold.value(),
+                                          self.checkBox_sim_communities.isChecked(),
+                                          self.comboBox_sim_halo.currentText() or None)
+
+    def _reinert_settings(self) -> tuple:
+        return self._corpus_settings() + (self.spinBox_reinert_size.value(),
+                                          self.spinBox_reinert_min_freq.value(),
+                                          self.spinBox_reinert_max_classes.value(),
+                                          self.spinBox_reinert_min_size.value())
+
+    def _bertopic_settings(self) -> tuple:
+        return self._corpus_settings() + (self.comboBox_bertopic_unit.currentData(),
+                                          self.comboBox_bertopic_model.currentText().strip(),
+                                          self.spinBox_bertopic_min_size.value(),
+                                          self.spinBox_bertopic_top_words.value())
+
+    def _is_result_current(self, name: str, settings: tuple) -> bool:
+        return self._result_settings.get(name) == settings
+
+    def _ensure_statistics_current(self) -> bool:
+        if not self._is_result_current("statistics", self._statistics_settings()):
+            return self.run_statistics()
+        return self.descstats is not None
+
+    def _ensure_ca_current(self) -> bool:
+        if not self._is_result_current("ca", self._ca_settings()):
+            return self.run_ca()
+        return self.ca_result is not None
+
+    def _ensure_similarity_current(self) -> bool:
+        if not self._is_result_current("similarity", self._similarity_settings()):
+            return self.run_similarity()
+        return self.similarity_graph is not None
+
+    def _ensure_reinert_current(self) -> bool:
+        if not self._is_result_current("reinert", self._reinert_settings()):
+            return self.run_reinert()
+        return self.reinert_result is not None
+
+    def _ensure_bertopic_current(self) -> bool:
+        if not self._is_result_current("bertopic", self._bertopic_settings()):
+            return self.run_bertopic()
+        return self.bertopic_result is not None
+
+    # --- Statistics tab ---
+
+    def run_statistics(self) -> bool:
+        """ Calculate the descending statistics and, when a partition variable is
+        selected, the chi-square specificities, both from the same lexical table,
+        and show them in a single report. Returns True on success. """
+
+        self.descstats = None
+        self.specificites_results = None
+        self._result_settings.pop("statistics", None)
+        self.textBrowser_stats.clear()
+        min_freq = self.spinBox_stats_min_freq.value()
+        table = self.get_lexical_table(min_freq=min_freq)
         if table is None:
             return False
+        # read after the rebuild: the variable combo may have been refilled
+        settings = self._statistics_settings()
         variable = self.comboBox_stats_variable.currentData() or None
+        p_threshold = self.doubleSpinBox_spec_p.value()
         try:
-            self.descstats = descendant_statistics(table, variable=variable)
+            descstats = descendant_statistics(table, variable=variable)
+            specificites_results = None
+            if variable:
+                specificites_results = specificities(table, variable, min_freq=min_freq,
+                                                     p_threshold=p_threshold)
         except Exception as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
             return False
+        self.descstats = descstats
+        self.specificites_results = specificites_results
+        self.statistics_variable = variable
+        self.statistics_p_threshold = p_threshold
+        self._result_settings["statistics"] = settings
         msg = (_("Text statistics: ") + _("Segments: ") + str(len(table.segment_texts))
-               + " | " + _("Occurrences: ") + str(self.descstats["total_occurrences"])
-               + " | " + _("Forms: ") + str(self.descstats["distinct_forms"]))
-        self.parent_textEdit.append(msg)
-        return True
-
-    def run_statistics(self):
-        """ Calculate all the statistics (descending statistics and, when a partition
-        variable is selected, the chi-square specificities) and show them in a
-        single report. """
-
-        if not self.run_descstats():
-            return
-        variable = self.comboBox_stats_variable.currentData() or None
+               + " | " + _("Occurrences: ") + str(descstats["total_occurrences"])
+               + " | " + _("Forms: ") + str(descstats["distinct_forms"]))
         if variable:
-            self.run_specificites()
+            msg += "\n" + _("Specificities: ") + str(len(specificites_results)) + " " \
+                + _("rows for variable ") + variable
+        self.parent_textEdit.append(msg)
         self.textBrowser_stats.setHtml(statistics_html(
-            self.descstats,
-            self.specificites_results if variable else None,
-            variable=variable,
-            p_threshold=self.doubleSpinBox_spec_p.value()))
+            descstats, specificites_results, variable=variable, p_threshold=p_threshold))
+        return True
 
     def _descstats_csv_rows(self):
         rows = [[_("Form"), _("Frequency"), _("%")]]
@@ -550,9 +673,7 @@ class DialogTextStats(QtWidgets.QDialog):
         return rows
 
     def export_descstats_csv(self):
-        if self.descstats is None:
-            self.run_descstats()
-        if self.descstats is None:
+        if not self._ensure_statistics_current():
             return
         e = ExportDirectoryPathDialog(self.app, "Text_statistics.csv")
         filepath = e.filepath
@@ -565,27 +686,29 @@ class DialogTextStats(QtWidgets.QDialog):
         self.parent_textEdit.append(msg)
 
     def export_descstats_html(self):
-        if self.descstats is None:
-            self.run_descstats()
-        if self.descstats is None:
+        """ Export the report shown in the Statistics tab (with the specificities
+        when a partition variable is selected). """
+
+        if not self._ensure_statistics_current():
             return
-        variable = self.comboBox_stats_variable.currentData() or None
         e = ExportDirectoryPathDialog(self.app, "Text_statistics.html")
         filepath = e.filepath
         if filepath is None:
             return
         with open(filepath, "w", encoding="utf-8") as file_:
-            file_.write(descstats_html(self.descstats, variable=variable))
+            file_.write(statistics_html(self.descstats, self.specificites_results,
+                                        variable=self.statistics_variable,
+                                        p_threshold=self.statistics_p_threshold))
         msg = _("Text statistics HTML exported to: ") + filepath
         Message(self.app, _("HTML export"), msg).exec()
         self.parent_textEdit.append(msg)
 
     def export_descstats_odt(self):
-        if self.descstats is None:
-            self.run_descstats()
-        if self.descstats is None:
+        """ Export the report shown in the Statistics tab (with the specificities
+        when a partition variable is selected). """
+
+        if not self._ensure_statistics_current():
             return
-        variable = self.comboBox_stats_variable.currentData() or None
         e = ExportDirectoryPathDialog(self.app, "Text_statistics.odt")
         filepath = e.filepath
         if filepath is None:
@@ -593,7 +716,9 @@ class DialogTextStats(QtWidgets.QDialog):
         if not filepath.lower().endswith(".odt"):
             filepath += ".odt"
         try:
-            doc = descstats_odt(self.descstats, variable=variable)
+            doc = descstats_odt(self.descstats, variable=self.statistics_variable,
+                                specificities=self.specificites_results,
+                                p_threshold=self.statistics_p_threshold)
             doc.save(filepath)
         except Exception as err:
             logger.error(err)
@@ -603,34 +728,14 @@ class DialogTextStats(QtWidgets.QDialog):
         Message(self.app, _("ODT export"), msg).exec()
         self.parent_textEdit.append(msg)
 
-    def run_specificites(self) -> bool:
-        """ Compute and store the chi-square specificities for the selected variable.
-        Returns True on success. """
-
-        variable = self.comboBox_stats_variable.currentData()
-        if not variable:
+    def _ensure_specificities_current(self) -> bool:
+        if not self.comboBox_stats_variable.currentData():
             Message(self.app, _("No variable"), _("Select a partition variable")).exec()
             return False
-        table = self.get_lexical_table(min_freq=self.spinBox_stats_min_freq.value())
-        if table is None:
-            return False
-        try:
-            self.specificites_results = specificities(
-                table, variable,
-                min_freq=self.spinBox_stats_min_freq.value(),
-                p_threshold=self.doubleSpinBox_spec_p.value())
-        except Exception as err:
-            logger.error(err)
-            Message(self.app, _("Error"), str(err), "warning").exec()
-            return False
-        msg = _("Specificities: ") + str(len(self.specificites_results)) + " " + _("rows for variable ") + variable
-        self.parent_textEdit.append(msg)
-        return True
+        return self._ensure_statistics_current() and self.specificites_results is not None
 
     def export_specificites_csv(self):
-        if self.specificites_results is None:
-            self.run_specificites()
-        if self.specificites_results is None:
+        if not self._ensure_specificities_current():
             return
         e = ExportDirectoryPathDialog(self.app, "Specificities.csv")
         filepath = e.filepath
@@ -646,25 +751,22 @@ class DialogTextStats(QtWidgets.QDialog):
         self.parent_textEdit.append(msg)
 
     def export_specificites_html(self):
-        if self.specificites_results is None:
-            self.run_specificites()
-        if self.specificites_results is None:
+        if not self._ensure_specificities_current():
             return
-        variable = self.comboBox_stats_variable.currentData()
         e = ExportDirectoryPathDialog(self.app, "Specificities.html")
         filepath = e.filepath
         if filepath is None:
             return
         with open(filepath, "w", encoding="utf-8") as file_:
-            file_.write(specificites_html(self.specificites_results, variable=variable,
-                                          p_threshold=self.doubleSpinBox_spec_p.value()))
+            file_.write(specificites_html(self.specificites_results, variable=self.statistics_variable,
+                                          p_threshold=self.statistics_p_threshold))
         msg = _("Specificities HTML exported to: ") + filepath
         Message(self.app, _("HTML export"), msg).exec()
         self.parent_textEdit.append(msg)
 
     def export_iramuteq_dialog(self):
-        """ Export the current corpus (coded segments, plus whole documents when
-        the checkbox is set) in the IRaMuTeQ text format: each segment is preceded
+        """ Export the current corpus (coded segments, case texts or whole documents,
+        as for the analyses) in the IRaMuTeQ text format: each segment is preceded
         by a "****" line with the starred variables (*code_<modality>, *cas_<modality>,
         *doc_<modality>, and one *<attribute>_<modality> per file/case attribute). """
 
@@ -689,19 +791,24 @@ class DialogTextStats(QtWidgets.QDialog):
         Message(self.app, _("IRaMuTeQ export"), msg).exec()
         self.parent_textEdit.append(msg)
 
-    def _compute_ca(self):
-        """ Compute the correspondence analysis and a fresh factor-map Figure.
-        Returns (result, figure) or None on error. A fresh Figure is returned each
-        time because the Figure shown in a DialogFigure cannot be saved once its
-        Qt canvas has been closed/deleted. """
+    # --- Graphs tab: correspondence analysis ---
 
+    def run_ca(self) -> bool:
+        """ Correspondence analysis of the lexical table (forms x variable
+        modalities, or forms x segments) and display of the factor map.
+        Returns True on success. """
+
+        self.ca_result = None
+        self.ca_figure = None
+        self._result_settings.pop("ca", None)
         table = self.get_lexical_table(min_freq=self.spinBox_graph_min_freq.value())
         if table is None:
-            return None
+            return False
+        settings = self._ca_settings()
         variable = self.comboBox_ca_variable.currentData()
         if not variable:
             Message(self.app, _("No variable"), _("Select a partition variable")).exec()
-            return None
+            return False
         try:
             if variable == "__segments__":
                 matrix = table.active_matrix
@@ -714,18 +821,9 @@ class DialogTextStats(QtWidgets.QDialog):
         except Exception as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
-            return None
-        return result, figure
-
-    def run_ca(self):
-        """ Correspondence analysis of the lexical table (forms x variable
-        modalities, or forms x segments) and display of the factor map. """
-
-        computed = self._compute_ca()
-        if computed is None:
-            return
-        self.ca_result, self.ca_figure = computed
-        result = self.ca_result
+            return False
+        self.ca_result, self.ca_figure = result, figure
+        self._result_settings["ca"] = settings
         n_axes = len(result["eigenvalues"])
         self.tableWidget_ca.setRowCount(n_axes)
         for axis in range(n_axes):
@@ -742,14 +840,10 @@ class DialogTextStats(QtWidgets.QDialog):
         msg = _("Correspondence analysis: ") + str(n_axes) + " " + _("axes")
         self.parent_textEdit.append(msg)
         self._embed_figure("widget_ca_plot", self.ca_figure, "_ca_canvas")
+        return True
 
     def export_ca_csv(self):
-        if self.ca_result is None:
-            computed = self._compute_ca()
-            if computed is None:
-                return
-            self.ca_result, self.ca_figure = computed
-        if self.ca_result is None:
+        if not self._ensure_ca_current():
             return
         e = ExportDirectoryPathDialog(self.app, "correspondence_analysis_coordinates.csv")
         filepath = e.filepath
@@ -759,7 +853,8 @@ class DialogTextStats(QtWidgets.QDialog):
         n_axes = len(result["eigenvalues"])
         with open(filepath, "w", encoding="utf-8-sig", newline="") as file_:
             writer = csv.writer(file_)
-            header = [_("Form"), _("Frequency")] + [f"F{a + 1}" for a in range(n_axes)]                 + [f"contrib{a + 1}" for a in range(n_axes)] + [f"cos2_{a + 1}" for a in range(n_axes)]
+            header = ([_("Form"), _("Frequency")] + [f"F{a + 1}" for a in range(n_axes)]
+                      + [f"contrib{a + 1}" for a in range(n_axes)] + [f"cos2_{a + 1}" for a in range(n_axes)])
             writer.writerow(header)
             writer.writerows(ca_coordinate_rows(result, n_axes=n_axes))
             writer.writerow([])
@@ -772,12 +867,10 @@ class DialogTextStats(QtWidgets.QDialog):
         self.parent_textEdit.append(msg)
 
     def export_ca_png(self):
-        # recompute a fresh figure: the one shown in a closed DialogFigure has a
-        # deleted Qt canvas and cannot be saved again
-        computed = self._compute_ca()
-        if computed is None:
+        if not self._ensure_ca_current():
             return
-        figure = computed[1]
+        # fresh figure: one shown in a closed pop-out has lost its Qt canvas
+        figure = plot_ca(self.ca_result, axes=(0, 1))
         e = ExportDirectoryPathDialog(self.app, "correspondence_analysis_factor_map.png")
         filepath = e.filepath
         if filepath is None:
@@ -787,18 +880,26 @@ class DialogTextStats(QtWidgets.QDialog):
         Message(self.app, _("PNG export"), msg).exec()
         self.parent_textEdit.append(msg)
 
-    def run_reinert(self):
-        """ Reinert CHD on the corpus: initial context unit segmentation, forms x initial context unit matrix of the
-        active forms, then top-down dichotomic classification maximizing the
-        chi-square between classes. """
+    # --- Reinert classification tab ---
 
+    def run_reinert(self) -> bool:
+        """ Reinert CHD on the corpus: initial context unit segmentation, forms x initial
+        context unit matrix of the active forms, then top-down dichotomic classification
+        maximizing the chi-square between classes. Returns True on success. """
+
+        self.reinert_result = None
+        self._result_settings.pop("reinert", None)
+        self.treeWidget_reinert.clear()
+        self.tableWidget_reinert_profile.setRowCount(0)
+        self.textBrowser_reinert_uci.clear()
         if not self.get_segments():  # always rebuild: the selection may have changed
-            return
+            return False
         if not self.segments:
             Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
-            return
+            return False
+        settings = self._reinert_settings()
         try:
-            self.reinert_result = reinert_from_segments(
+            result = reinert_from_segments(
                 self.segments,
                 size=self.spinBox_reinert_size.value(),
                 min_freq=self.spinBox_reinert_min_freq.value(),
@@ -810,9 +911,9 @@ class DialogTextStats(QtWidgets.QDialog):
         except Exception as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
-            return
-        result = self.reinert_result
-        self.treeWidget_reinert.clear()
+            return False
+        self.reinert_result = result
+        self._result_settings["reinert"] = settings
         for cls in result["classes"]:
             top_forms = ", ".join(p["forme"] for p in cls["profile"][:5])
             item = QtWidgets.QTreeWidgetItem([f"class {cls['id']}", str(cls["size"]),
@@ -827,6 +928,7 @@ class DialogTextStats(QtWidgets.QDialog):
             + ", " + _("chi2/df ratio: ") + f"{result['chi2_ratio']:.3f}" + ")")
         msg = _("Reinert classification: ") + str(result["n_classes"]) + " " + _("classes")
         self.parent_textEdit.append(msg)
+        return True
 
     def reinert_class_selected(self, item, _column):
         class_id = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
@@ -849,9 +951,7 @@ class DialogTextStats(QtWidgets.QDialog):
             "\n\n".join(rep["text"] for rep in cls["representative_ucis"]))
 
     def export_reinert_csv(self):
-        if self.reinert_result is None:
-            self.run_reinert()
-        if self.reinert_result is None:
+        if not self._ensure_reinert_current():
             return
         e = ExportDirectoryPathDialog(self.app, "Reinert_classification.csv")
         filepath = e.filepath
@@ -885,36 +985,42 @@ class DialogTextStats(QtWidgets.QDialog):
 
     def show_reinert_dendrogram(self):
         """ Show the dendrogram of the CHD binary tree (leaves = classes, internal
-        nodes at height = chi2 of the split) in a non-blocking matplotlib window. """
+        nodes at height = chi2 of the split) in the Reinert tab. """
 
-        if self.reinert_result is None:
-            self.run_reinert()
-        if self.reinert_result is None:
+        if not self._ensure_reinert_current():
             return
         figure = draw_dendrogram(self.reinert_result)
         self._embed_figure("widget_reinert_dendro_plot", figure, "_reinert_dendro_canvas")
 
     def show_reinert_ca(self):
-        """ Show the correspondence analysis of forms x classes in a non-blocking
-        matplotlib window, with PNG export. """
+        """ Show the correspondence analysis of forms x classes in the Reinert tab. """
 
-        if self.reinert_result is None:
-            self.run_reinert()
-        if self.reinert_result is None:
+        if not self._ensure_reinert_current():
             return
         figure = plot_ca(self.reinert_result["ca"], axes=(0, 1))
         self._reinert_ca_figure = figure
         self._embed_figure("widget_reinert_ca_plot", figure, "_reinert_ca_canvas")
 
-    def run_bertopic(self):
-        """ BERTopic-style analysis of the corpus: BERT embeddings
-        (sentence-transformers), clustering, c-TF-IDF topic words. """
+    # --- Topics tab ---
 
+    def run_bertopic(self) -> bool:
+        """ BERTopic-style analysis of the corpus: BERT embeddings
+        (sentence-transformers), clustering, c-TF-IDF topic words.
+        Returns True on success. """
+
+        self.bertopic_result = None
+        self.bertopic_distribution = None
+        self.bertopic_distribution_variable = None
+        self._bertopic_segment_variables = []
+        self._result_settings.pop("bertopic", None)
+        self.tableWidget_bertopic.setRowCount(0)
+        self.tableWidget_bertopic_dist.setRowCount(0)
         if not self.get_segments():  # always rebuild: the selection may have changed
-            return
+            return False
         if not self.segments:
             Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
-            return
+            return False
+        settings = self._bertopic_settings()
         model_name = self.comboBox_bertopic_model.currentText().strip() or DEFAULT_MODEL
         unit = self.comboBox_bertopic_unit.currentData()
         # busy pop-up: the first run downloads the BERT model and can take minutes
@@ -938,8 +1044,8 @@ class DialogTextStats(QtWidgets.QDialog):
                     segments = self.segments
                 if not segments:
                     Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
-                    return
-                self.bertopic_result = bertopic_analysis(
+                    return False
+                result = bertopic_analysis(
                     segments,
                     model_name=model_name,
                     min_cluster_size=self.spinBox_bertopic_min_size.value(),
@@ -953,15 +1059,17 @@ class DialogTextStats(QtWidgets.QDialog):
                         _("BERTopic needs the sentence-transformers and torch packages "
                           "(pip install sentence-transformers torch).") + "\n" + str(err),
                         "warning").exec()
-                return
+                return False
             except Exception as err:
                 logger.error(err)
                 Message(self.app, _("Error"), str(err), "warning").exec()
-                return
+                return False
         finally:
             progress.close()
             QtWidgets.QApplication.processEvents()
-        result = self.bertopic_result
+        self.bertopic_result = result
+        self._bertopic_segment_variables = [segment["variables"] for segment in segments]
+        self._result_settings["bertopic"] = settings
         self.tableWidget_bertopic.setRowCount(len(result["topics"]))
         for row, topic in enumerate(result["topics"]):
             words = ", ".join(f"{w} ({s:.3f})" for w, s in topic["top_words"])
@@ -976,61 +1084,79 @@ class DialogTextStats(QtWidgets.QDialog):
             _("Documents: ") + str(result["n_docs"]) + " | " + _("Topics: ") + str(result["n_topics"])
             + " | " + _("Noise documents: ") + str(result["n_noise"]) + " | " + _("Unit: ")
             + self.comboBox_bertopic_unit.currentText() + " | " + _("Model: ") + result["model"])
-        variable = self.comboBox_bertopic_variable.currentData()
-        self.bertopic_distribution = None
-        if variable:
-            try:
-                self.bertopic_distribution = topic_by_variable(
-                    result["labels"], [s["variables"] for s in segments], variable)
-            except Exception as err:
-                logger.error(err)
-                self.bertopic_distribution = None
-            else:
-                modalities, topic_ids, counts = self.bertopic_distribution
-                self.tableWidget_bertopic_dist.setColumnCount(1 + len(topic_ids))
-                self.tableWidget_bertopic_dist.setHorizontalHeaderLabels(
-                    [variable] + [f"topic {topic}" for topic in topic_ids])
-                self.tableWidget_bertopic_dist.setRowCount(len(modalities))
-                for i, modality in enumerate(modalities):
-                    item = QtWidgets.QTableWidgetItem(modality)
-                    item.setFlags(item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
-                    self.tableWidget_bertopic_dist.setItem(i, 0, item)
-                    for j in range(len(topic_ids)):
-                        cell = QtWidgets.QTableWidgetItem(str(int(counts[i, j])))
-                        cell.setFlags(cell.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
-                        self.tableWidget_bertopic_dist.setItem(i, 1 + j, cell)
-                self._fit_table(self.tableWidget_bertopic_dist)
+        self._update_bertopic_distribution()
         msg = "BERTopic: " + str(result["n_topics"]) + " " + _("topics") + " (" + model_name + ")"
         self.parent_textEdit.append(msg)
+        return True
+
+    def _update_bertopic_distribution(self):
+        """ Topic distribution per modality of the selected variable, from the
+        last BERTopic result (no new embeddings needed). """
+
+        variable = self.comboBox_bertopic_variable.currentData() or None
+        self.bertopic_distribution = None
+        self.bertopic_distribution_variable = variable
+        self.tableWidget_bertopic_dist.setRowCount(0)
+        if not variable or self.bertopic_result is None:
+            return
+        try:
+            self.bertopic_distribution = topic_by_variable(
+                self.bertopic_result["labels"], self._bertopic_segment_variables, variable)
+        except Exception as err:
+            logger.error(err)
+            self.bertopic_distribution = None
+            return
+        modalities, topic_ids, counts = self.bertopic_distribution
+        self.tableWidget_bertopic_dist.setColumnCount(1 + len(topic_ids))
+        self.tableWidget_bertopic_dist.setHorizontalHeaderLabels(
+            [variable] + [f"topic {topic}" for topic in topic_ids])
+        self.tableWidget_bertopic_dist.setRowCount(len(modalities))
+        for i, modality in enumerate(modalities):
+            item = QtWidgets.QTableWidgetItem(modality)
+            item.setFlags(item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            self.tableWidget_bertopic_dist.setItem(i, 0, item)
+            for j in range(len(topic_ids)):
+                cell = QtWidgets.QTableWidgetItem(str(int(counts[i, j])))
+                cell.setFlags(cell.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+                self.tableWidget_bertopic_dist.setItem(i, 1 + j, cell)
+        self._fit_table(self.tableWidget_bertopic_dist)
+
+    def _ensure_bertopic_distribution_current(self) -> bool:
+        """ Refresh the distribution when the variable changed since the last run.
+        Returns False (with a message) when no variable is selected. """
+
+        if self.bertopic_distribution_variable != (self.comboBox_bertopic_variable.currentData() or None):
+            self._update_bertopic_distribution()
+        if self.bertopic_distribution is None:
+            Message(self.app, _("No variable"), _("Select a partition variable")).exec()
+            return False
+        return True
 
     def show_bertopic_chart(self):
-        """ Bar chart of the topic sizes in a non-blocking matplotlib window. """
+        """ Bar chart of the topic sizes in the Topics tab. """
 
-        if self.bertopic_result is None:
-            self.run_bertopic()
-        if self.bertopic_result is None:
+        if not self._ensure_bertopic_current():
             return
         figure = plot_topic_sizes(self.bertopic_result)
         self._embed_figure("widget_topics_plot", figure, "_topics_canvas")
 
     def show_bertopic_distribution(self):
         """ Stacked bar chart of the topic distribution per modality of the selected
-        variable (code, case, document, attribute) in a non-blocking window. """
+        variable (code, case, document, attribute) in the Topics tab. """
 
-        if self.bertopic_result is None:
-            self.run_bertopic()
-        if self.bertopic_result is None or self.bertopic_distribution is None:
-            Message(self.app, _("No variable"), _("Select a partition variable")).exec()
+        if not self._ensure_bertopic_current():
+            return
+        if not self._ensure_bertopic_distribution_current():
             return
         modalities, topic_ids, counts = self.bertopic_distribution
         figure = plot_topic_distribution(modalities, topic_ids, counts)
         self._embed_figure("widget_topics_dist_plot", figure, "_topics_dist_canvas")
 
     def export_bertopic_csv(self):
-        if self.bertopic_result is None:
-            self.run_bertopic()
-        if self.bertopic_result is None:
+        if not self._ensure_bertopic_current():
             return
+        if self.bertopic_distribution_variable != (self.comboBox_bertopic_variable.currentData() or None):
+            self._update_bertopic_distribution()
         e = ExportDirectoryPathDialog(self.app, "BERTopic_topics.csv")
         filepath = e.filepath
         if filepath is None:
@@ -1049,10 +1175,9 @@ class DialogTextStats(QtWidgets.QDialog):
                 rep = topic["representative_texts"][0] if topic["representative_texts"] else ""
                 writer.writerow([f"topic {topic['topic']}", topic["size"], words, rep])
             if self.bertopic_distribution is not None:
-                variable = self.comboBox_bertopic_variable.currentData()
                 modalities, topic_ids, counts = self.bertopic_distribution
                 writer.writerow([])
-                writer.writerow([_("Distribution by variable") + ": " + variable]
+                writer.writerow([_("Distribution by variable") + ": " + self.bertopic_distribution_variable]
                                 + [f"topic {topic}" for topic in topic_ids])
                 for i, modality in enumerate(modalities):
                     writer.writerow([modality] + [int(c) for c in counts[i]])
@@ -1060,15 +1185,20 @@ class DialogTextStats(QtWidgets.QDialog):
         Message(self.app, _("CSV export"), msg).exec()
         self.parent_textEdit.append(msg)
 
-    def _compute_similarity(self):
-        """ Compute the similarity graph, communities and a fresh Figure.
-        Returns (graph, communities, figure) or None on error. A fresh Figure is
-        returned each time because the Figure shown in a DialogFigure cannot be
-        saved once its Qt canvas has been closed/deleted. """
+    # --- Graphs tab: similarity graph ---
 
+    def run_similarity(self) -> bool:
+        """ Build the co-occurrence similarity graph and show it in the Graphs tab.
+        Returns True on success. """
+
+        self.similarity_graph = None
+        self.similarity_communities = []
+        self.similarity_figure = None
+        self._result_settings.pop("similarity", None)
         table = self.get_lexical_table(min_freq=1)
         if table is None:
-            return None
+            return False
+        halo = self.comboBox_sim_halo.currentText() or None
         try:
             labels, cooc, doc_freq, freq = cooccurrence(
                 table, min_freq=self.spinBox_graph_min_freq.value())
@@ -1079,55 +1209,47 @@ class DialogTextStats(QtWidgets.QDialog):
             communities = []
             if self.checkBox_sim_communities.isChecked():
                 communities = detect_communities(graph, seed=42)
-            halo = self.comboBox_sim_halo.currentText() or None
             figure = draw_similarity_graph(graph, halo=halo)
         except Exception as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
-            return None
-        return graph, communities, figure
-
-    def run_similarity(self):
-        """ Build the co-occurrence similarity graph and show it in a non-blocking
-        matplotlib window. """
-
-        computed = self._compute_similarity()
-        if computed is None:
-            return
-        self.similarity_graph, self.similarity_communities, self.similarity_figure = computed
-        graph = self.similarity_graph
+            return False
+        self.similarity_graph, self.similarity_communities, self.similarity_figure = graph, communities, figure
         edges = sorted(graph.edges(data=True), key=lambda e: -e[2]["weight"])[:20]
         lines = [f"{u} - {v}: {data['weight']:.3f}" for u, v, data in edges]
         info = _("Nodes: ") + str(graph.number_of_nodes()) + " | " + _("Edges: ") + str(graph.number_of_edges())
-        if self.similarity_communities:
-            info += " | " + _("Communities: ") + str(len(self.similarity_communities))
-            for i, community in enumerate(self.similarity_communities):
+        if communities:
+            info += " | " + _("Communities: ") + str(len(communities))
+            for i, community in enumerate(communities):
                 lines.append(f"community {i + 1}: " + ", ".join(sorted(community)))
         self.textBrowser_sim.setPlainText("\n".join(lines))
         self.label_sim_info.setText(info)
         # refill the halo combo with the graph forms, keeping the current selection if possible
-        current_halo = self.comboBox_sim_halo.currentText()
         freqs = nx.get_node_attributes(graph, "freq")
+        self.comboBox_sim_halo.blockSignals(True)
         self.comboBox_sim_halo.clear()
         self.comboBox_sim_halo.addItem("")
         for node in sorted(graph.nodes, key=lambda n: -freqs.get(n, 0)):
             self.comboBox_sim_halo.addItem(node)
-        if current_halo:
-            index = self.comboBox_sim_halo.findText(current_halo)
+        if halo:
+            index = self.comboBox_sim_halo.findText(halo)
             if index >= 0:
                 self.comboBox_sim_halo.setCurrentIndex(index)
+        self.comboBox_sim_halo.blockSignals(False)
+        # a halo form missing from the new graph is dropped from the combo and the drawing
+        self.similarity_halo = self.comboBox_sim_halo.currentText() or None
+        self._result_settings["similarity"] = self._similarity_settings()
         msg = _("Similarity graph: ") + str(graph.number_of_nodes()) + " " + _("nodes") + ", " \
             + str(graph.number_of_edges()) + " " + _("edges")
         self.parent_textEdit.append(msg)
-        self._embed_figure("widget_sim_plot", self.similarity_figure, "_sim_canvas")
+        self._embed_figure("widget_sim_plot", figure, "_sim_canvas")
+        return True
 
     def export_similarity_png(self):
-        # recompute a fresh figure: the one shown in a closed DialogFigure has a
-        # deleted Qt canvas and cannot be saved again
-        computed = self._compute_similarity()
-        if computed is None:
+        if not self._ensure_similarity_current():
             return
-        figure = computed[2]
+        # fresh figure: one shown in a closed pop-out has lost its Qt canvas
+        figure = draw_similarity_graph(self.similarity_graph, halo=self.similarity_halo)
         e = ExportDirectoryPathDialog(self.app, "Similarity_graph.png")
         filepath = e.filepath
         if filepath is None:
@@ -1136,6 +1258,7 @@ class DialogTextStats(QtWidgets.QDialog):
         msg = _("Similarity graph exported to: ") + filepath
         Message(self.app, _("PNG export"), msg).exec()
         self.parent_textEdit.append(msg)
+
 
 class DialogFigure(QtWidgets.QDialog):
     """ Non-blocking dialog showing a matplotlib Figure (canvas + Save PNG button). """

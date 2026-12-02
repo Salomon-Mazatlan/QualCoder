@@ -89,7 +89,29 @@
            </property>
            <property name="toolTip">
             <string>Restrict the corpus to the coded texts of the selected codes. 
-If no code is selected (all codes), the whole documents are used instead</string>
+If no code is selected (all codes), the texts of the selected cases are used, or the whole documents when no case is selected</string>
+           </property>
+           <property name="text">
+            <string/>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="pushButton_select_coders">
+           <property name="minimumSize">
+            <size>
+             <width>32</width>
+             <height>32</height>
+            </size>
+           </property>
+           <property name="maximumSize">
+            <size>
+             <width>32</width>
+             <height>32</height>
+            </size>
+           </property>
+           <property name="toolTip">
+            <string>Restrict the coded texts to the selected coders (applies only when specific codes are selected)</string>
            </property>
            <property name="text">
             <string/>
@@ -233,10 +255,10 @@ Whole documents if all codes are selected, otherwise the coded texts of the sele
             </size>
            </property>
            <property name="toolTip">
-            <string>Current corpus selection: files, cases and codes. 'Codes: all' = the whole documents are used (only the file selection applies); specific codes = only their coded texts are used</string>
+            <string>Current corpus selection: files, cases, codes and coders. Specific codes = only their coded texts are used; 'Codes: all' with selected cases = the texts of those cases; otherwise the whole documents</string>
            </property>
            <property name="text">
-            <string>All files, cases and codes</string>
+            <string>All files, cases, codes and coders</string>
            </property>
            <property name="wordWrap">
             <bool>true</bool>
