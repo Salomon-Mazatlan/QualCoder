@@ -610,6 +610,8 @@ class DialogTextStats(QtWidgets.QDialog):
 
     def _project_variables(self) -> list:
         variables = {"case", "code", "document"}
+        if self.app.conn is None:
+            return sorted(variables)
         cur = self.app.conn.cursor()
         cur.execute("select name, caseOrFile from attribute_type")
         for name, attribute_kind in cur.fetchall():
