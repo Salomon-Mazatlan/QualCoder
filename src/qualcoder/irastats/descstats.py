@@ -88,14 +88,19 @@ def variable_values_from_segments(table: LexicalTable, variable: str) -> list:
     return [str(variables.get(variable, "")) for variables in table.segment_variables]
 
 
-def frequency_rows(stats: dict, active_only: bool = False) -> list:
-    """CSV rows of the frequency table: [form, frequency, percent]. """
+def frequency_rows(stats: dict, active_only: bool = False, with_type: bool = False) -> list:
+    """CSV rows of the frequency table: [form, frequency, percent], plus the form
+    type (active or supplementary) when with_type is True. """
 
     rows = []
     frequencies = stats["active_frequencies"] if active_only else stats["frequencies"]
+    active = {form for form, _count in stats["active_frequencies"]}
     total = stats["total_occurrences"] or 1
     for form, count in frequencies:
-        rows.append([form, count, round(100.0 * count / total, 4)])
+        row = [form, count, round(100.0 * count / total, 4)]
+        if with_type:
+            row.append(_("active") if form in active else _("supplementary"))
+        rows.append(row)
     return rows
 
 

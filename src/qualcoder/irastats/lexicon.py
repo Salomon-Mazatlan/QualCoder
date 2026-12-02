@@ -23,8 +23,9 @@ https://qualcoder.org/
 """Lexical table: sparse matrix of forms x segments.
 
 Forms are split into "active" forms (frequency >= min_freq, or explicitly
-listed) and "supplementary" forms (the rest), following the IRaMuTeQ
-active/supplementary forms distinction. Supplementary forms are kept in the
+listed) and "supplementary" forms (the rest, plus the function words when
+function_words="supplementary"), following the IRaMuTeQ active/supplementary
+forms distinction. Supplementary forms are kept in the
 table (and re-injected at interpretation time) but excluded from the matrix
 used by the factor analyses.
 """
@@ -36,7 +37,8 @@ from typing import Optional
 import numpy as np
 from scipy import sparse
 
-from .text import load_stopwords, segment_tokens
+from .function_words import load_function_words
+from .text import load_stopwords, segment_forms, segment_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +101,8 @@ class LexicalTable:
 def build_lexical_table(segments: list, language: str = "fr", min_freq: int = 1,
                         stopwords: Optional[set] = None, stem: bool = False, lowercase: bool = True,
                         active_forms: Optional[list] = None, supplementary_forms: Optional[list] = None,
-                        custom_stopwords_path: Optional[str] = None) -> LexicalTable:
+                        custom_stopwords_path: Optional[str] = None, lemmatize: bool = False,
+                        function_words: str = "remove") -> LexicalTable:
     """Build the sparse lexical table (forms x segments) of a corpus.
 
     Args:
@@ -112,13 +115,29 @@ def build_lexical_table(segments: list, language: str = "fr", min_freq: int = 1,
         active_forms: forms forced into the active set whatever their frequency
         supplementary_forms: forms forced into the supplementary set
         custom_stopwords_path: path of an editable stopwords file
+        lemmatize: replace each token by its lemma (optional simplemma package)
+        function_words: "remove" drops the general stopwords of qualcoder.stopwords;
+            "supplementary" keeps the function words (irastats.function_words) and
+            numbers as supplementary forms, counted in the totals but left out
+            of the analyses (IRaMuTeQ behaviour)
     Returns:
         A LexicalTable.
     """
 
-    all_stopwords = load_stopwords(language, extra_words=stopwords, custom_path=custom_stopwords_path)
-    tokenized = [segment_tokens(segment["text"], language=language, lowercase=lowercase,
-                                stopwords=all_stopwords, stem=stem) for segment in segments]
+    function_forms = set()
+    if function_words == "supplementary":
+        all_stopwords = load_function_words(language, extra_words=stopwords, custom_path=custom_stopwords_path)
+        tokenized = []
+        for segment in segments:
+            forms = segment_forms(segment["text"], language=language, lowercase=lowercase,
+                                  stopwords=all_stopwords, stem=stem, lemmatize=lemmatize)
+            function_forms.update(form for form, is_function in forms if is_function)
+            tokenized.append([form for form, _is_function in forms])
+    else:
+        all_stopwords = load_stopwords(language, extra_words=stopwords, custom_path=custom_stopwords_path)
+        tokenized = [segment_tokens(segment["text"], language=language, lowercase=lowercase,
+                                    stopwords=all_stopwords, stem=stem, lemmatize=lemmatize)
+                     for segment in segments]
 
     counts = Counter()
     for tokens in tokenized:
@@ -126,7 +145,7 @@ def build_lexical_table(segments: list, language: str = "fr", min_freq: int = 1,
     forms = sorted(counts.keys(), key=lambda form: (-counts[form], form))
     form_index = {form: i for i, form in enumerate(forms)}
 
-    active_set = {form for form, count in counts.items() if count >= min_freq}
+    active_set = {form for form, count in counts.items() if count >= min_freq and form not in function_forms}
     if active_forms:
         active_set.update(active_forms)
     if supplementary_forms:

@@ -50,6 +50,7 @@ from .irastats import (
 from .irastats.similarity import build_graph, cooccurrence, detect_communities, draw_similarity_graph, similarity_matrix
 from .irastats.ca import ca_coordinate_rows, correspondence_analysis, lexical_table_by_variable, plot_ca
 from .irastats.reinert import build_uci_segments, draw_dendrogram, reinert_from_segments
+from .irastats.text import lemmatization_available, lemmatizer_available, preload_lemmatizer, stemming_available
 from .topic_model import (
     AI_MODEL,
     DEFAULT_MODEL,
@@ -107,6 +108,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self.specificites_results = None
         self.statistics_variable = None
         self.statistics_p_threshold = 0.05
+        self.statistics_method = "hypergeometric"
         self.ca_result = None
         self.ca_figure = None
         self.reinert_result = None
@@ -189,6 +191,7 @@ class DialogTextStats(QtWidgets.QDialog):
             "pushButton_select_cases": "mdi6.account-multiple",
             "pushButton_select_codes": "mdi6.text",
             "pushButton_select_coders": "mdi6.account-edit-outline",
+            "pushButton_clear_selection": "mdi6.reload",
             "pushButton_build_corpus": "mdi6.play",
             "pushButton_export_iramuteq": "mdi6.export",
             "pushButton_descstats_run": "mdi6.play",
@@ -239,6 +242,10 @@ class DialogTextStats(QtWidgets.QDialog):
         self.comboBox_bertopic_unit.addItem(_("Whole documents"), "documents")
         self.comboBox_bertopic_unit.addItem(_("Initial context units (Reinert size)"), "uci")
         self.comboBox_bertopic_model.addItems([DEFAULT_MODEL, AI_MODEL])
+        self.comboBox_spec_method.addItem(_("Hypergeometric (Lafon)"), "hypergeometric")
+        self.comboBox_spec_method.addItem(_("Chi-square"), "chi2")
+        self.checkBox_lemmatize.setChecked(lemmatizer_available())
+        self._update_normalisation_options()
         self._fill_variable_combo(self.comboBox_stats_variable)
         self._fill_variable_combo(self.comboBox_ca_variable)
         self.comboBox_ca_variable.insertItem(0, _("Segments"), "__segments__")
@@ -251,6 +258,9 @@ class DialogTextStats(QtWidgets.QDialog):
         self.pushButton_select_cases.clicked.connect(self.select_cases)
         self.pushButton_select_codes.clicked.connect(self.select_codes)
         self.pushButton_select_coders.clicked.connect(self.select_coders)
+        self.pushButton_clear_selection.clicked.connect(self.clear_selection)
+        self.comboBox_language.currentIndexChanged.connect(self._update_normalisation_options)
+        self.checkBox_lemmatize.toggled.connect(self._update_normalisation_options)
         self.pushButton_build_corpus.clicked.connect(self.build_corpus)
         self.pushButton_export_iramuteq.clicked.connect(self.export_iramuteq_dialog)
         self.pushButton_descstats_run.clicked.connect(self.run_statistics)
@@ -283,6 +293,28 @@ class DialogTextStats(QtWidgets.QDialog):
         self.pushButton_info_2.clicked.connect(self.analysis_information)
         self.pushButton_info_3.clicked.connect(self.analysis_information)
         self.pushButton_info_4.clicked.connect(self.analysis_information)
+
+    def _update_normalisation_options(self):
+        """ Lemmatization needs a supported language (and Python's lzma module);
+        light stemming only exists for French and English and gives way to
+        lemmatization. The language dictionary is loaded in the background. """
+
+        language = self.comboBox_language.currentText()
+        can_lemmatize = lemmatization_available(language)
+        self.checkBox_lemmatize.setEnabled(can_lemmatize)
+        if not lemmatizer_available():
+            self.checkBox_lemmatize.setToolTip(
+                _("Lemmatization is not available: this Python installation has no lzma module."))
+        can_stem = stemming_available(language) and not self._use_lemmatization()
+        self.checkBox_stem.setEnabled(can_stem)
+        if self._use_lemmatization():
+            preload_lemmatizer(language)
+
+    def _use_lemmatization(self) -> bool:
+        return self.checkBox_lemmatize.isChecked() and self.checkBox_lemmatize.isEnabled()
+
+    def _use_stemming(self) -> bool:
+        return self.checkBox_stem.isChecked() and self.checkBox_stem.isEnabled()
 
     def analysis_information(self):
         ui = DialogInformation(self.app, _("Text analysis"), lexicometry_information)
@@ -468,6 +500,19 @@ class DialogTextStats(QtWidgets.QDialog):
             Message(self.app, _("Select coders"),
                     _("The coder selection applies only when specific codes are selected.")).exec()
 
+    def clear_selection(self):
+        """ Back to the whole project: no file, case, code or coder filter.
+        The corpus preview is emptied until the corpus is built again. """
+
+        self.file_ids = []
+        self.case_ids = []
+        self.code_ids = []
+        self.coder_names = []
+        self.segments = []
+        self.tableWidget_segments.setRowCount(0)
+        self.label_corpus_info.setText("")
+        self._update_selection_label()
+
     def _update_selection_label(self):
         if self.code_ids:
             codes_text = str(len(self.code_ids))
@@ -528,7 +573,9 @@ class DialogTextStats(QtWidgets.QDialog):
                 self.segments,
                 language=self.comboBox_language.currentText(),
                 min_freq=min_freq,
-                stem=self.checkBox_stem.isChecked(),
+                stem=self._use_stemming(),
+                lemmatize=self._use_lemmatization(),
+                function_words="supplementary",
             )
         except Exception as err:
             logger.error(err)
@@ -699,12 +746,13 @@ class DialogTextStats(QtWidgets.QDialog):
     def _corpus_settings(self) -> tuple:
         coders = tuple(self.coder_names) if self.code_ids else ()  # coders only filter coded texts
         return (tuple(self.file_ids), tuple(self.case_ids), tuple(self.code_ids), coders,
-                self.comboBox_language.currentText(), self.checkBox_stem.isChecked())
+                self.comboBox_language.currentText(), self._use_stemming(), self._use_lemmatization())
 
     def _statistics_settings(self) -> tuple:
         return self._corpus_settings() + (self.spinBox_stats_min_freq.value(),
                                           self.comboBox_stats_variable.currentData() or None,
-                                          self.doubleSpinBox_spec_p.value())
+                                          self.doubleSpinBox_spec_p.value(),
+                                          self.comboBox_spec_method.currentData())
 
     def _ca_settings(self) -> tuple:
         return self._corpus_settings() + (self.spinBox_graph_min_freq.value(),
@@ -727,7 +775,8 @@ class DialogTextStats(QtWidgets.QDialog):
         unit = self.comboBox_bertopic_unit.currentData()
         uci_size = self.spinBox_reinert_size.value() if unit == "uci" else None
         if unit == "documents":  # whole documents only depend on the file selection
-            corpus = (tuple(self.file_ids), self.comboBox_language.currentText(), self.checkBox_stem.isChecked())
+            corpus = (tuple(self.file_ids), self.comboBox_language.currentText(), self._use_stemming(),
+                      self._use_lemmatization())
         else:
             corpus = self._corpus_settings()
         return corpus + (unit, uci_size,
@@ -782,12 +831,13 @@ class DialogTextStats(QtWidgets.QDialog):
         settings = self._statistics_settings()
         variable = self.comboBox_stats_variable.currentData() or None
         p_threshold = self.doubleSpinBox_spec_p.value()
+        method = self.comboBox_spec_method.currentData()
         try:
             descstats = descendant_statistics(table, variable=variable)
             specificites_results = None
             if variable:
                 specificites_results = specificities(table, variable, min_freq=min_freq,
-                                                     p_threshold=p_threshold)
+                                                     p_threshold=p_threshold, method=method)
         except Exception as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
@@ -796,6 +846,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self.specificites_results = specificites_results
         self.statistics_variable = variable
         self.statistics_p_threshold = p_threshold
+        self.statistics_method = method
         self._result_settings["statistics"] = settings
         msg = (_("Text statistics: ") + _("Segments: ") + str(len(table.segment_texts))
                + " | " + _("Occurrences: ") + str(descstats["total_occurrences"])
@@ -805,12 +856,12 @@ class DialogTextStats(QtWidgets.QDialog):
                 + _("rows for variable ") + variable
         self.parent_textEdit.append(msg)
         self.textBrowser_stats.setHtml(statistics_html(
-            descstats, specificites_results, variable=variable, p_threshold=p_threshold))
+            descstats, specificites_results, variable=variable, p_threshold=p_threshold, method=method))
         return True
 
     def _descstats_csv_rows(self):
-        rows = [[_("Form"), _("Frequency"), _("%")]]
-        rows += frequency_rows(self.descstats)
+        rows = [[_("Form"), _("Frequency"), _("%"), _("Type")]]
+        rows += frequency_rows(self.descstats, with_type=True)
         rows.append([])
         rows.append([_("Hapax")])
         rows += hapax_rows(self.descstats)
@@ -846,7 +897,8 @@ class DialogTextStats(QtWidgets.QDialog):
         with open(filepath, "w", encoding="utf-8") as file_:
             file_.write(statistics_html(self.descstats, self.specificites_results,
                                         variable=self.statistics_variable,
-                                        p_threshold=self.statistics_p_threshold))
+                                        p_threshold=self.statistics_p_threshold,
+                                        method=self.statistics_method))
         msg = _("Text statistics HTML exported to: ") + filepath
         Message(self.app, _("HTML export"), msg).exec()
         self.parent_textEdit.append(msg)
@@ -866,7 +918,8 @@ class DialogTextStats(QtWidgets.QDialog):
         try:
             doc = descstats_odt(self.descstats, variable=self.statistics_variable,
                                 specificities=self.specificites_results,
-                                p_threshold=self.statistics_p_threshold)
+                                p_threshold=self.statistics_p_threshold,
+                                method=self.statistics_method)
             doc.save(filepath)
         except Exception as err:
             logger.error(err)
@@ -907,7 +960,8 @@ class DialogTextStats(QtWidgets.QDialog):
             return
         with open(filepath, "w", encoding="utf-8") as file_:
             file_.write(specificites_html(self.specificites_results, variable=self.statistics_variable,
-                                          p_threshold=self.statistics_p_threshold))
+                                          p_threshold=self.statistics_p_threshold,
+                                          method=self.statistics_method))
         msg = _("Specificities HTML exported to: ") + filepath
         Message(self.app, _("HTML export"), msg).exec()
         self.parent_textEdit.append(msg)
@@ -1057,7 +1111,9 @@ class DialogTextStats(QtWidgets.QDialog):
             "max_classes": self.spinBox_reinert_max_classes.value(),
             "min_class_size": self.spinBox_reinert_min_size.value(),
             "language": self.comboBox_language.currentText(),
-            "stem": self.checkBox_stem.isChecked(),
+            "stem": self._use_stemming(),
+            "lemmatize": self._use_lemmatization(),
+            "function_words": "supplementary",
         }
         try:
             result = self._run_in_background(lambda: reinert_from_segments(segments, **parameters),
@@ -1082,6 +1138,8 @@ class DialogTextStats(QtWidgets.QDialog):
         self.label_reinert_info.setText(
             _("Classes: ") + str(result["n_classes"])
             + " | " + _("Initial context units: ") + str(len(result["uci_texts"]))
+            + " | " + _("Classified: ") + f"{result['n_classified']}/{len(result['uci_texts'])} "
+            + f"({result['classified_percent']:.1f}%)"
             + " | chi2 = " + f"{result['chi2']:.2f}" + " (df = " + str(result["df"])
             + ", " + _("chi2/df ratio: ") + f"{result['chi2_ratio']:.3f}" + ")")
         msg = _("Reinert classification: ") + str(result["n_classes"]) + " " + _("classes")
@@ -1132,6 +1190,9 @@ class DialogTextStats(QtWidgets.QDialog):
             writer.writerow([_("Classes"), result["n_classes"]])
             writer.writerow(["chi2", round(result["chi2"], 6), "df", result["df"],
                              _("chi2/df ratio"), round(result["chi2_ratio"], 6)])
+            writer.writerow([_("Classified initial context units"), result["n_classified"],
+                             _("Initial context units"), len(result["uci_texts"]),
+                             "%", round(result["classified_percent"], 2)])
             writer.writerow([])
             writer.writerow([_("Class"), _("Initial context unit"), "chi2", _("Characteristic forms")])
             for cls in result["classes"]:
@@ -1204,7 +1265,8 @@ class DialogTextStats(QtWidgets.QDialog):
             "min_cluster_size": self.spinBox_bertopic_min_size.value(),
             "top_n": self.spinBox_bertopic_top_words.value(),
             "language": self.comboBox_language.currentText(),
-            "stem": self.checkBox_stem.isChecked(),
+            "stem": self._use_stemming(),
+            "lemmatize": self._use_lemmatization(),
         }
         try:
             result = self._run_in_background(

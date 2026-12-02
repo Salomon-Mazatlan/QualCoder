@@ -118,6 +118,28 @@ If no code is selected (all codes), the texts of the selected cases are used, or
            </property>
           </widget>
          </item>
+         <item>
+          <widget class="QPushButton" name="pushButton_clear_selection">
+           <property name="minimumSize">
+            <size>
+             <width>32</width>
+             <height>32</height>
+            </size>
+           </property>
+           <property name="maximumSize">
+            <size>
+             <width>32</width>
+             <height>32</height>
+            </size>
+           </property>
+           <property name="toolTip">
+            <string>Clear the corpus selection and go back to all files, cases, codes and coders</string>
+           </property>
+           <property name="text">
+            <string/>
+           </property>
+          </widget>
+         </item>
          <item alignment="Qt::AlignmentFlag::AlignRight">
           <widget class="QLabel" name="label_language">
            <property name="minimumSize">
@@ -127,7 +149,7 @@ If no code is selected (all codes), the texts of the selected cases are used, or
             </size>
            </property>
            <property name="toolTip">
-            <string>Language used for tokenisation, stopwords and light stemming</string>
+            <string>Language used for tokenisation, function words and lemmatization</string>
            </property>
            <property name="text">
             <string>Language:</string>
@@ -140,7 +162,17 @@ If no code is selected (all codes), the texts of the selected cases are used, or
          <item>
           <widget class="QComboBox" name="comboBox_language">
            <property name="toolTip">
-            <string>Language used for tokenisation, stopwords and light stemming</string>
+            <string>Language used for tokenisation, function words and lemmatization</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QCheckBox" name="checkBox_lemmatize">
+           <property name="toolTip">
+            <string>Lemmatization: group the inflected forms of a word under its dictionary form (trabajamos, trabajaba = trabajar), as IRaMuTeQ does. French, English, German, Spanish, Italian and Portuguese</string>
+           </property>
+           <property name="text">
+            <string>Lemmatization</string>
            </property>
           </widget>
          </item>
@@ -154,7 +186,7 @@ If no code is selected (all codes), the texts of the selected cases are used, or
            </property>
            <property name="toolTip">
             <string>Light stemming (truncate trailing suffixes).
-Heavy lemmatizer not used.</string>
+French and English only. Not used when lemmatization is on.</string>
            </property>
            <property name="text">
             <string>Light stemming</string>
@@ -404,7 +436,7 @@ Forms occurring at least this many times in the corpus are used in the analyses.
             </size>
            </property>
            <property name="toolTip">
-            <string>Keep the specificities with a two-sided p-value &lt;= threshold</string>
+            <string>Keep the specificities with a p-value &lt;= threshold (two-sided for chi-square, one-sided for the hypergeometric law)</string>
            </property>
            <property name="text">
             <string>Probability threshold:</string>
@@ -414,7 +446,7 @@ Forms occurring at least this many times in the corpus are used in the analyses.
          <item>
           <widget class="QDoubleSpinBox" name="doubleSpinBox_spec_p">
            <property name="toolTip">
-            <string>Keep the specificities with a two-sided p-value &lt;= threshold</string>
+            <string>Keep the specificities with a p-value &lt;= threshold (two-sided for chi-square, one-sided for the hypergeometric law)</string>
            </property>
            <property name="decimals">
             <number>4</number>
@@ -430,6 +462,23 @@ Forms occurring at least this many times in the corpus are used in the analyses.
            </property>
            <property name="value">
             <double>0.050000000000000</double>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="label_spec_method">
+           <property name="toolTip">
+            <string>Specificity calculation: chi-square, or the hypergeometric law (Lafon, IRaMuTeQ default), more reliable for rare forms</string>
+           </property>
+           <property name="text">
+            <string>Method:</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QComboBox" name="comboBox_spec_method">
+           <property name="toolTip">
+            <string>Specificity calculation: chi-square, or the hypergeometric law (Lafon, IRaMuTeQ default), more reliable for rare forms</string>
            </property>
           </widget>
          </item>

@@ -20,15 +20,18 @@ https://qualcoder.wordpress.com/
 https://qualcoder.org/
 """
 
-"""Tokenisation, normalisation, stopwords and light stemming.
+"""Tokenisation, normalisation, stopwords, lemmatization and light stemming.
 
-The stemming is deliberately light (suffix stripping, no heavy dependency such
-as spaCy): the "stem" option of the analyses uses light_stem, the "none" option
-keeps the surface forms.
+Lemmatization uses simplemma (MIT licence), included in irastats/vendor with
+the dictionaries of French, English, German, Spanish, Italian and Portuguese, so
+every installation gives the same lemmas. Light stemming is suffix stripping for French and English.
+Stopwords double as function words: they can be removed, or kept as
+supplementary forms as IRaMuTeQ does with articles, pronouns and the like.
 """
 
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -49,6 +52,83 @@ FR_SUFFIXES = (
     "ées", "ée", "és", "é", "ers", "er", "ir", "re", "s",
 )
 EN_SUFFIXES = ("ing", "ed", "es", "s")
+STEMMING_LANGUAGES = ("fr", "en")
+LEMMATIZATION_LANGUAGES = ("fr", "en", "de", "es", "it", "pt")
+# tokens whose dictionary lemma would change their meaning ("sí" means yes, not "él")
+LEMMA_EXCEPTIONS = {"es": {"sí": "sí", "muy": "muy"}}
+_lemma_cache = {}
+_dictionary_lock = threading.Lock()
+_loaded_dictionaries = set()
+
+
+def _simplemma():
+    from .vendor import simplemma
+    return simplemma
+
+
+def lemmatizer_available() -> bool:
+    """True when the included simplemma can be loaded (it needs Python's lzma module). """
+
+    try:
+        _simplemma()
+    except ImportError:
+        return False
+    return True
+
+
+def _load_dictionary(language: str):
+    """Load a language dictionary once; the first load takes a few seconds. """
+
+    if language in _loaded_dictionaries:
+        return
+    with _dictionary_lock:
+        if language not in _loaded_dictionaries:
+            _simplemma().lemmatize("a", lang=language)
+            _loaded_dictionaries.add(language)
+
+
+def preload_lemmatizer(language: str):
+    """Load the dictionary of a language in a background thread, so the first
+    analysis does not wait for it. """
+
+    if language not in LEMMATIZATION_LANGUAGES or language in _loaded_dictionaries:
+        return
+
+    def load():
+        try:
+            _load_dictionary(language)
+        except Exception as err:
+            logger.debug("lemmatizer preload failed for %s: %s", language, err)
+
+    threading.Thread(target=load, daemon=True).start()
+
+
+def lemmatization_available(language: str) -> bool:
+    return language in LEMMATIZATION_LANGUAGES and lemmatizer_available()
+
+
+def stemming_available(language: str) -> bool:
+    return language in STEMMING_LANGUAGES
+
+
+def lemmatize_token(token: str, language: str) -> str:
+    """Dictionary form of a token (simplemma), or the token itself when the
+    language or the package is not available. Results are cached. """
+
+    key = (language, token)
+    if key in _lemma_cache:
+        return _lemma_cache[key]
+    lemma = LEMMA_EXCEPTIONS.get(language, {}).get(token, token)
+    if language in LEMMATIZATION_LANGUAGES and token not in LEMMA_EXCEPTIONS.get(language, {}):
+        try:
+            _load_dictionary(language)
+            lemma = _simplemma().lemmatize(token, lang=language).lower() or token
+        except ImportError:
+            pass
+        except Exception as err:  # unexpected token or dictionary error
+            logger.debug("lemmatization failed for %r: %s", token, err)
+    _lemma_cache[key] = lemma
+    return lemma
 
 
 def tokenize(text: str, lowercase: bool = True) -> list:
@@ -135,8 +215,30 @@ def normalize_tokens(tokens: list, stopwords: Optional[set] = None, stem: bool =
 
 
 def segment_tokens(text: str, language: str = "fr", lowercase: bool = True,
-                   stopwords: Optional[set] = None, stem: bool = False) -> list:
+                   stopwords: Optional[set] = None, stem: bool = False, lemmatize: bool = False) -> list:
     """Full normalisation pipeline for one segment text: tokenize then normalize. """
 
+    if lemmatize:
+        return [form for form, is_function in segment_forms(text, language, lowercase, stopwords, stem, lemmatize)
+                if not is_function]
     return normalize_tokens(tokenize(text, lowercase=lowercase), stopwords=stopwords,
                             stem=stem, language=language)
+
+
+def segment_forms(text: str, language: str = "fr", lowercase: bool = True, stopwords: Optional[set] = None,
+                  stem: bool = False, lemmatize: bool = False) -> list:
+    """Every token of a segment as (form, is_function_word), keeping the function
+    words so they can become supplementary forms. A token is a function word
+    when it, or its lemma, is in stopwords, or when it is a number.
+    Lemmatization wins over stemming. """
+
+    stopwords = stopwords or set()
+    forms = []
+    for token in tokenize(text, lowercase=lowercase):
+        form = token
+        if lemmatize:
+            form = lemmatize_token(token, language)
+        elif stem:
+            form = light_stem(token, language)
+        forms.append((form, token in stopwords or form in stopwords or token.isdigit()))
+    return forms

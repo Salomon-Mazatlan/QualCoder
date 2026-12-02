@@ -55,7 +55,7 @@ def _add_table(doc, headers: list, rows: list):
 
 
 def descstats_odt(stats: dict, variable: str = None, specificities: list = None,
-                  p_threshold: float = 0.05):
+                  p_threshold: float = 0.05, method: str = "chi2"):
     """Build an ODT document of the descending statistics (IRaMuTeQ "rapport
     descendant"): summary measures, frequency table, hapax, the breakdown by
     the partition variable and its chi-square specificities when given.
@@ -65,7 +65,7 @@ def descstats_odt(stats: dict, variable: str = None, specificities: list = None,
     from odf.text import H, P
 
     from .descstats import frequency_rows, hapax_rows, variable_rows
-    from .specificites import specificity_rows
+    from .specificites import method_label, specificity_rows
 
     doc = OpenDocumentText()
     doc.text.addElement(H(outlinelevel=1, text=_("Text statistics")))
@@ -79,7 +79,7 @@ def descstats_odt(stats: dict, variable: str = None, specificities: list = None,
     ]
     _add_table(doc, [_("Measure"), _("Value")], summary)
     doc.text.addElement(H(outlinelevel=2, text=_("Frequencies (decreasing)")))
-    _add_table(doc, [_("Form"), _("Frequency"), _("%")], frequency_rows(stats))
+    _add_table(doc, [_("Form"), _("Frequency"), _("%"), _("Type")], frequency_rows(stats, with_type=True))
     if stats["hapax"]:
         doc.text.addElement(H(outlinelevel=2, text=_("Hapax") + f" ({len(stats['hapax'])})"))
         _add_table(doc, [_("Form"), _("Frequency")], hapax_rows(stats))
@@ -90,7 +90,8 @@ def descstats_odt(stats: dict, variable: str = None, specificities: list = None,
     if variable and specificities is not None:
         doc.text.addElement(H(outlinelevel=2, text=_("Specificities (chi-square)")))
         doc.text.addElement(P(text=_("Partition variable") + f": {variable} - "
-                                   + _("probability threshold") + f": {p_threshold}"))
+                                   + _("probability threshold") + f": {p_threshold} - "
+                                   + _("Method") + ": " + method_label(method)))
         if specificities:
             _add_table(doc, [_("Form"), _("Category"), _("Count"), _("Expected count"),
                              "chi2", _("Signed value"), "p"], specificity_rows(specificities))

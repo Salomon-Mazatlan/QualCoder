@@ -220,9 +220,12 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
             2 * min_class_size UCI
         max_iter: maximum reassignment iterations per split
     Returns:
-        dict with n_classes, uci_texts, class_of_uci, chi2, df, chi2_ratio,
-        classes (list of dicts: id, uci_indices, size, chi2, profile, representative_ucis),
-        tree, ca (correspondence analysis of forms x classes), params.
+        dict with n_classes, uci_texts, class_of_uci (0 = unclassified), chi2, df,
+        chi2_ratio, n_classified, classified_percent, classes (list of dicts: id,
+        uci_indices, size, chi2, profile, representative_ucis), tree, ca
+        (correspondence analysis of forms x classes), params.
+        UCI without any active form cannot be classified and stay out of the
+        classes, as in IRaMuTeQ; classified_percent is the usual quality check.
     """
 
     matrix = table.active_matrix
@@ -231,7 +234,10 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
         uci_texts = list(table.segment_texts)
     n = matrix.shape[1]
     if n == 0 or matrix.shape[0] == 0:
-        raise ValueError("Empty forms x UCI matrix")
+        raise ValueError(_("No active form reaches the minimum frequency. Lower it and try again."))
+    classifiable = np.where(np.asarray(matrix.sum(axis=0)).ravel() > 0)[0].tolist()
+    if len(classifiable) < 2:
+        raise ValueError(_("Too few initial context units contain active forms to classify them."))
 
     leaf_count = [0]
 
@@ -251,7 +257,7 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
                     node["children"] = [recurse(left), recurse(right)]
         return node
 
-    tree = recurse(list(range(n)))
+    tree = recurse(classifiable)
 
     # collect leaves (classes) in traversal order, keeping the parent split chi2
     leaves = []
@@ -287,10 +293,6 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
 
     # class profiles and representative UCI, via signed chi-square specificities
     # of each form for each class (form x class contingency on presence)
-    variables = [{"class": str(class_of_uci[j])} for j in range(n)]
-    profile_table = LexicalTable(forms=forms, matrix=matrix, segment_texts=uci_texts,
-                                 segment_variables=variables, active_indices=list(range(len(forms))),
-                                 supplementary_indices=[])
     for cls in classes:
         cls_id = str(cls["id"])
         profile = []
@@ -329,7 +331,8 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
     dense = matrix.toarray()
     agg = np.zeros((dense.shape[0], len(classes)), dtype=np.int64)
     for j, cls_id in enumerate(class_of_uci):
-        agg[:, col_index[str(cls_id)]] += dense[:, j]
+        if cls_id:
+            agg[:, col_index[str(cls_id)]] += dense[:, j]
     ca = correspondence_analysis(sparse.csr_matrix(agg), row_labels=forms,
                                  col_labels=[_("Class") + f" {c['id']}" for c in classes])
 
@@ -340,6 +343,8 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
         "chi2": chi2,
         "df": df,
         "chi2_ratio": chi2 / df,
+        "n_classified": len(classifiable),
+        "classified_percent": 100.0 * len(classifiable) / n,
         "classes": classes,
         "tree": tree,
         "ca": ca,
@@ -430,7 +435,8 @@ def draw_dendrogram(result: dict, figsize=(10, 7), top_forms: int = 5):
 def reinert_from_segments(segments: list, size: int = 40, min_freq: int = 3, max_classes: int = 10,
                           min_class_size: int = 3, max_iter: int = 100, language: str = "fr",
                           stem: bool = False, stopwords: set = None,
-                          custom_stopwords_path: str = None) -> dict:
+                          custom_stopwords_path: str = None, lemmatize: bool = False,
+                          function_words: str = "remove") -> dict:
     """Full Reinert pipeline from corpus segments: UCI segmentation, forms x UCI
     matrix of the active forms (frequency >= min_freq), then the CHD.
 
@@ -442,7 +448,8 @@ def reinert_from_segments(segments: list, size: int = 40, min_freq: int = 3, max
     if not uci_segments:
         raise ValueError("No UCI produced from the corpus")
     table = build_lexical_table(uci_segments, language=language, min_freq=min_freq, stem=stem,
-                                stopwords=stopwords, custom_stopwords_path=custom_stopwords_path)
+                                stopwords=stopwords, custom_stopwords_path=custom_stopwords_path,
+                                lemmatize=lemmatize, function_words=function_words)
     return reinert_classification(table, uci_texts=[s["text"] for s in uci_segments],
                                   max_classes=max_classes, min_class_size=min_class_size,
                                   max_iter=max_iter)

@@ -41,7 +41,8 @@ import os
 
 import numpy as np
 
-from .irastats.text import load_stopwords, tokenize
+from .irastats.function_words import load_function_words
+from .irastats.text import tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +165,7 @@ def ctfidf_topics(texts: list, labels, top_n: int = 10, stopwords: set = None,
     labels = np.asarray(labels)
     stopwords = stopwords or set()
     tokenized = [tokenize(text, lowercase=True) for text in texts]
-    tokenized = [[t for t in tokens if t not in stopwords] for tokens in tokenized]
+    tokenized = [[t for t in tokens if t not in stopwords and not t.isdigit()] for tokens in tokenized]
     unique_labels = sorted(set(labels.tolist()))
     topic_labels = [l for l in unique_labels if l != -1]
     n_topics = max(len(topic_labels), 1)
@@ -224,7 +225,8 @@ def topics_summary(texts: list, labels, top_n: int = 10, stopwords: set = None,
 
 def bertopic_analysis(segments: list, model_name: str = DEFAULT_MODEL, n_clusters: int = None,
                       min_cluster_size: int = 5, top_n: int = 10, language: str = "fr",
-                      stem: bool = False, custom_stopwords_path: str = None, seed: int = 42) -> dict:
+                      stem: bool = False, custom_stopwords_path: str = None, seed: int = 42,
+                      lemmatize: bool = False) -> dict:
     """Full BERTopic-style analysis of the corpus segments.
 
     Args:
@@ -235,6 +237,7 @@ def bertopic_analysis(segments: list, model_name: str = DEFAULT_MODEL, n_cluster
         top_n: number of top words per topic
         language: for the stopwords used in the c-TF-IDF
         stem: apply light stemming before the c-TF-IDF
+        lemmatize: use lemmas in the c-TF-IDF (optional simplemma package)
         custom_stopwords_path: optional editable stopwords file
         seed: random seed (deterministic clustering)
     Returns:
@@ -248,10 +251,11 @@ def bertopic_analysis(segments: list, model_name: str = DEFAULT_MODEL, n_cluster
     embeddings = compute_embeddings(texts, model_name=model_name)
     labels = cluster_embeddings(embeddings, n_clusters=n_clusters,
                                 min_cluster_size=min_cluster_size, seed=seed)
-    stopwords = load_stopwords(language, custom_path=custom_stopwords_path)
-    if stem:
-        from .irastats.text import normalize_tokens
-        texts = [" ".join(normalize_tokens(tokenize(t), stopwords=stopwords, stem=True, language=language))
+    # function words only: the general stopword lists also drop content words such as "trabajo"
+    stopwords = load_function_words(language, custom_path=custom_stopwords_path)
+    if lemmatize or stem:
+        from .irastats.text import segment_tokens
+        texts = [" ".join(segment_tokens(t, language=language, stopwords=stopwords, stem=stem, lemmatize=lemmatize))
                  for t in texts]
         stopwords = set()
     topics = topics_summary(texts, labels, top_n=top_n, stopwords=stopwords, language=language)
