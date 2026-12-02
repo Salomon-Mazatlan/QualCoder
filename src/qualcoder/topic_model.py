@@ -52,12 +52,14 @@ AI_MODELS_FOLDER = os.path.join(os.path.expanduser("~"), ".cache", "torch", "sen
 
 
 def local_model_path(model_name: str):
-    """Folder of a model already downloaded by QualCoder's AI setup, or None. """
+    """Folder of a model fully downloaded by QualCoder's AI setup, or None
+    (an interrupted download falls back to the model name). """
 
     folder = os.path.join(AI_MODELS_FOLDER, model_name.replace("/", "_"))
-    if os.path.isfile(os.path.join(folder, "modules.json")) or os.path.isfile(os.path.join(folder, "config.json")):
-        return folder
-    return None
+    has_config = all(os.path.isfile(os.path.join(folder, name)) for name in ("config.json", "modules.json"))
+    has_weights = any(os.path.isfile(os.path.join(folder, name))
+                      for name in ("pytorch_model.bin", "model.safetensors"))
+    return folder if has_config and has_weights else None
 
 
 def is_e5_model(model_name: str) -> bool:

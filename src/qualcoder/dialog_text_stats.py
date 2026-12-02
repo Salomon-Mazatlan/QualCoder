@@ -22,13 +22,13 @@ https://qualcoder.org/
 
 import csv
 import logging
+import threading
 
 import networkx as nx
 import qtawesome as qta
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .ai_async_worker import Worker
 from .GUI.ui_dialog_text_stats import Ui_DialogTextStats
 from .helpers import ExportDirectoryPathDialog, Message
 from .information import DialogInformation, lexicometry_information
@@ -71,9 +71,15 @@ class BackgroundCancelled(Exception):
     """The user cancelled a background calculation, or another one is still running. """
 
 
+class _BackgroundRelay(QtCore.QObject):
+    """Carries the outcome of a background calculation back to the GUI thread. """
+
+    done = QtCore.pyqtSignal(object, object)  # result, exception
+
+
 class DialogTextStats(QtWidgets.QDialog):
     """ Text statistics in the style of the IRaMuTeQ software, computed on the
-    coded segments (or the whole documents) of the current project.
+    coded segments, the case texts or the whole documents of the current project.
 
     Opened from the Reports menu. The analysable corpus is built with
     irastats.corpus from the project database (self.app.conn); every computation
@@ -151,6 +157,19 @@ class DialogTextStats(QtWidgets.QDialog):
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                            QtWidgets.QSizePolicy.Policy.Ignored)
         self.resize(1100, 750)
+        self.app.project_events.project_data_changed.connect(self._on_project_data_changed)
+
+    def _on_project_data_changed(self, tables, source):
+        """ Coding, cases, files or attributes changed elsewhere: stored results no
+        longer match the project, so exports and charts recompute them. """
+
+        if source is self or not isinstance(tables, list):
+            return
+        watched_tables = {"source", "code_name", "code_text", "cases", "case_text", "attribute", "attribute_type"}
+        if watched_tables.isdisjoint(tables):
+            return
+        self._result_settings.clear()
+        self.segments = []
 
     def _setup_icons(self):
         """qtawesome icons for the buttons. """
@@ -284,6 +303,13 @@ class DialogTextStats(QtWidgets.QDialog):
         canvas = FigureCanvas(figure)
         layout.addWidget(canvas)
         setattr(self, canvas_attr, canvas)
+
+    def _remove_embedded_figure(self, canvas_attr: str):
+        canvas = getattr(self, canvas_attr, None)
+        if canvas is not None:
+            canvas.parentWidget().layout().removeWidget(canvas)
+            canvas.deleteLater()
+            setattr(self, canvas_attr, None)
 
     def _popout(self, figure, title: str):
         """Open a figure in a separate non-blocking window (kept referenced). """
@@ -496,8 +522,9 @@ class DialogTextStats(QtWidgets.QDialog):
 
     def _refresh_variable_combos(self):
         """ Refill the partition variable combos after a corpus rebuild, keeping
-        the current selection when it still exists. """
+        the current selection when it still exists, and warn when it does not. """
 
+        missing = set()
         for name in ("comboBox_stats_variable", "comboBox_ca_variable",
                      "comboBox_bertopic_variable"):
             combo = getattr(self, name, None)
@@ -511,6 +538,13 @@ class DialogTextStats(QtWidgets.QDialog):
                 index = combo.findData(current)
                 if index >= 0:
                     combo.setCurrentIndex(index)
+                else:
+                    missing.add(current)
+        if missing:
+            msg = _("The selected partition variable is not in the current corpus and was reset: ") \
+                + ", ".join(sorted(missing))
+            self.parent_textEdit.append(msg)
+            Message(self.app, _("Partition variable"), msg).exec()
 
     def build_corpus(self):
         """ Build the corpus, show a preview and the corpus size. """
@@ -592,33 +626,37 @@ class DialogTextStats(QtWidgets.QDialog):
             raise BackgroundCancelled()
         outcome = {}
         loop = QtCore.QEventLoop()
+        relay = _BackgroundRelay()
 
-        def store_result(result):
-            outcome["result"] = result
-            loop.quit()
-
-        def store_error(_exception_type, exception, _traceback):
-            outcome["error"] = exception
-            loop.quit()
-
-        def mark_finished():
+        def store_outcome(result, exception):
             self._background_running = False
+            if exception is not None:
+                outcome["error"] = exception
+            else:
+                outcome["result"] = result
+            loop.quit()
 
-        worker = Worker(lambda signals: function())
-        worker.signals.result.connect(store_result)
-        worker.signals.error.connect(store_error)
-        worker.signals.finished.connect(mark_finished)
+        def calculate():
+            # daemon thread: a cancelled calculation does not keep QualCoder alive on exit
+            try:
+                result, exception = function(), None
+            except BaseException as err:
+                result, exception = None, err
+            relay.done.emit(result, exception)
+
+        relay.done.connect(store_outcome)
         progress = QtWidgets.QProgressDialog(message, _("Cancel"), 0, 0, self)
         progress.setWindowTitle(_("Lexicometry (text statistics)"))
         progress.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
         progress.setMinimumDuration(0)
         progress.canceled.connect(loop.quit)
+        progress.rejected.connect(loop.quit)  # Escape key
         self._background_running = True
-        QtCore.QThreadPool.globalInstance().start(worker)
+        threading.Thread(target=calculate, daemon=True).start()
         progress.show()
-        if not outcome:
-            loop.exec()
+        loop.exec()
         progress.canceled.disconnect(loop.quit)
+        progress.rejected.disconnect(loop.quit)
         progress.close()
         progress.deleteLater()
         if "error" in outcome:
@@ -875,9 +913,7 @@ class DialogTextStats(QtWidgets.QDialog):
         modalities, or forms x segments) and display of the factor map.
         Returns True on success. """
 
-        self.ca_result = None
-        self.ca_figure = None
-        self._result_settings.pop("ca", None)
+        self._clear_ca_result()
         table = self.get_lexical_table(min_freq=self.spinBox_graph_min_freq.value())
         if table is None:
             return False
@@ -918,6 +954,14 @@ class DialogTextStats(QtWidgets.QDialog):
         self.parent_textEdit.append(msg)
         self._embed_figure("widget_ca_plot", self.ca_figure, "_ca_canvas")
         return True
+
+    def _clear_ca_result(self):
+        self.ca_result = None
+        self.ca_figure = None
+        self._result_settings.pop("ca", None)
+        self.tableWidget_ca.setRowCount(0)
+        self.label_ca_info.setText("")
+        self._remove_embedded_figure("_ca_canvas")
 
     def export_ca_csv(self):
         if not self._ensure_ca_current():
@@ -964,17 +1008,14 @@ class DialogTextStats(QtWidgets.QDialog):
         context unit matrix of the active forms, then top-down dichotomic classification
         maximizing the chi-square between classes. Returns True on success. """
 
-        self.reinert_result = None
-        self._result_settings.pop("reinert", None)
-        self.treeWidget_reinert.clear()
-        self.tableWidget_reinert_profile.setRowCount(0)
-        self.textBrowser_reinert_uci.clear()
+        settings = self._reinert_settings()
         if not self.get_segments():  # always rebuild: the selection may have changed
+            self._clear_reinert_result()
             return False
         if not self.segments:
+            self._clear_reinert_result()
             Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
             return False
-        settings = self._reinert_settings()
         segments = list(self.segments)
         parameters = {
             "size": self.spinBox_reinert_size.value(),
@@ -990,9 +1031,11 @@ class DialogTextStats(QtWidgets.QDialog):
         except BackgroundCancelled:
             return False
         except Exception as err:
+            self._clear_reinert_result()
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
             return False
+        self._clear_reinert_result()
         self.reinert_result = result
         self._result_settings["reinert"] = settings
         for cls in result["classes"]:
@@ -1010,6 +1053,17 @@ class DialogTextStats(QtWidgets.QDialog):
         msg = _("Reinert classification: ") + str(result["n_classes"]) + " " + _("classes")
         self.parent_textEdit.append(msg)
         return True
+
+    def _clear_reinert_result(self):
+        self.reinert_result = None
+        self._result_settings.pop("reinert", None)
+        self.treeWidget_reinert.clear()
+        self.tableWidget_reinert_profile.setRowCount(0)
+        self.textBrowser_reinert_uci.clear()
+        self.label_reinert_info.setText("")
+        self._remove_embedded_figure("_reinert_dendro_canvas")
+        self._remove_embedded_figure("_reinert_ca_canvas")
+        self._reinert_ca_figure = None
 
     def reinert_class_selected(self, item, _column):
         class_id = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
@@ -1089,13 +1143,6 @@ class DialogTextStats(QtWidgets.QDialog):
         (sentence-transformers), clustering, c-TF-IDF topic words.
         Returns True on success. """
 
-        self.bertopic_result = None
-        self.bertopic_distribution = None
-        self.bertopic_distribution_variable = None
-        self._bertopic_segment_variables = []
-        self._result_settings.pop("bertopic", None)
-        self.tableWidget_bertopic.setRowCount(0)
-        self.tableWidget_bertopic_dist.setRowCount(0)
         settings = self._bertopic_settings()
         model_name = self.comboBox_bertopic_model.currentText().strip() or DEFAULT_MODEL
         unit = self.comboBox_bertopic_unit.currentData()
@@ -1107,12 +1154,15 @@ class DialogTextStats(QtWidgets.QDialog):
                 if unit == "uci":
                     segments = build_uci_segments(segments, size=self.spinBox_reinert_size.value())
             else:
+                self._clear_bertopic_result()
                 return False
         except Exception as err:
+            self._clear_bertopic_result()
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
             return False
         if not segments:
+            self._clear_bertopic_result()
             Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
             return False
         parameters = {
@@ -1130,6 +1180,7 @@ class DialogTextStats(QtWidgets.QDialog):
         except BackgroundCancelled:
             return False
         except ImportError as err:
+            self._clear_bertopic_result()
             logger.error(err)
             Message(self.app, _("BERT embeddings unavailable"),
                     _("BERTopic needs the sentence-transformers and torch packages "
@@ -1137,9 +1188,11 @@ class DialogTextStats(QtWidgets.QDialog):
                     "warning").exec()
             return False
         except Exception as err:
+            self._clear_bertopic_result()
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
             return False
+        self._clear_bertopic_result()
         self.bertopic_result = result
         self._bertopic_segment_variables = [segment["variables"] for segment in segments]
         self._result_settings["bertopic"] = settings
@@ -1162,6 +1215,18 @@ class DialogTextStats(QtWidgets.QDialog):
         self.parent_textEdit.append(msg)
         return True
 
+    def _clear_bertopic_result(self):
+        self.bertopic_result = None
+        self.bertopic_distribution = None
+        self.bertopic_distribution_variable = None
+        self._bertopic_segment_variables = []
+        self._result_settings.pop("bertopic", None)
+        self.tableWidget_bertopic.setRowCount(0)
+        self.tableWidget_bertopic_dist.setRowCount(0)
+        self.label_bertopic_info.setText("")
+        self._remove_embedded_figure("_topics_canvas")
+        self._remove_embedded_figure("_topics_dist_canvas")
+
     def _update_bertopic_distribution(self):
         """ Topic distribution per modality of the selected variable, from the
         last BERTopic result (no new embeddings needed). """
@@ -1170,6 +1235,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self.bertopic_distribution = None
         self.bertopic_distribution_variable = variable
         self.tableWidget_bertopic_dist.setRowCount(0)
+        self._remove_embedded_figure("_topics_dist_canvas")
         if not variable or self.bertopic_result is None:
             return
         try:
@@ -1264,10 +1330,7 @@ class DialogTextStats(QtWidgets.QDialog):
         """ Build the co-occurrence similarity graph and show it in the Graphs tab.
         Returns True on success. """
 
-        self.similarity_graph = None
-        self.similarity_communities = []
-        self.similarity_figure = None
-        self._result_settings.pop("similarity", None)
+        self._clear_similarity_result()
         table = self.get_lexical_table(min_freq=1)
         if table is None:
             return False
@@ -1317,6 +1380,15 @@ class DialogTextStats(QtWidgets.QDialog):
         self.parent_textEdit.append(msg)
         self._embed_figure("widget_sim_plot", figure, "_sim_canvas")
         return True
+
+    def _clear_similarity_result(self):
+        self.similarity_graph = None
+        self.similarity_communities = []
+        self.similarity_figure = None
+        self._result_settings.pop("similarity", None)
+        self.textBrowser_sim.clear()
+        self.label_sim_info.setText("")
+        self._remove_embedded_figure("_sim_canvas")
 
     def export_similarity_png(self):
         if not self._ensure_similarity_current():

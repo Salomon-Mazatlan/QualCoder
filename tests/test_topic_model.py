@@ -161,7 +161,11 @@ class TestEmbeddingModel(unittest.TestCase):
                 self.assertIsNone(tm.local_model_path(tm.AI_MODEL))
                 folder = os.path.join(tmp, "intfloat_multilingual-e5-large")
                 os.makedirs(folder)
-                open(os.path.join(folder, "modules.json"), "w").close()
+                for name in ("config.json", "modules.json"):
+                    open(os.path.join(folder, name), "w").close()
+                # interrupted download: no weights yet
+                self.assertIsNone(tm.local_model_path(tm.AI_MODEL))
+                open(os.path.join(folder, "pytorch_model.bin"), "w").close()
                 self.assertEqual(tm.local_model_path(tm.AI_MODEL), folder)
 
     def test_compute_embeddings_uses_local_copy_and_e5_prefix(self):
