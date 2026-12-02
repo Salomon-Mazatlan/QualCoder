@@ -170,7 +170,7 @@ def draw_similarity_graph(graph: nx.Graph, seed: int = 42, top_labels: int = 40,
     fig = Figure(figsize=figsize)
     ax = fig.add_subplot(111)
     if graph.number_of_nodes() == 0:
-        ax.set_title("Similarity graph (empty)")
+        ax.set_title(_("Similarity graph (empty)"))
         return fig
     pos = nx.spring_layout(graph, seed=seed)
     freqs = nx.get_node_attributes(graph, "freq")
@@ -200,7 +200,7 @@ def draw_similarity_graph(graph: nx.Graph, seed: int = 42, top_labels: int = 40,
                            edgecolors=edgecolors, linewidths=1.2)
     labels = {node: str(node)[:30] for node in sorted(graph.nodes, key=lambda n: -freqs.get(n, 0))[:top_labels]}
     nx.draw_networkx_labels(graph, pos, labels=labels, ax=ax, font_size=8)
-    ax.set_title("Similarity graph")
+    ax.set_title(_("Similarity graph"))
     ax.axis("off")
     fig.tight_layout()
     return fig

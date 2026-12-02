@@ -1781,7 +1781,7 @@ Used in the forms x initial context unit table (default 3, as in IRaMuTeQ)</stri
          <item>
           <widget class="QLabel" name="label_bertopic_unit">
            <property name="toolTip">
-            <string>Unit of analysis: coded segments, whole documents, or initial context units (~40 occurrences, as in the Reinert classification)</string>
+            <string>Unit of analysis: the corpus segments (coded texts, case texts or whole documents, as selected in the Corpus tab), the whole documents, or initial context units of the size set in the Reinert classification tab</string>
            </property>
            <property name="text">
             <string>Unit of analysis:</string>
@@ -1797,7 +1797,7 @@ Used in the forms x initial context unit table (default 3, as in IRaMuTeQ)</stri
             </size>
            </property>
            <property name="toolTip">
-            <string>Unit of analysis: coded segments, whole documents, or initial context units (~40 occurrences, as in the Reinert classification)</string>
+            <string>Unit of analysis: the corpus segments (coded texts, case texts or whole documents, as selected in the Corpus tab), the whole documents, or initial context units of the size set in the Reinert classification tab</string>
            </property>
           </widget>
          </item>

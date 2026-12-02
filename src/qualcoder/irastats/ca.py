@@ -144,8 +144,8 @@ def plot_ca(result: dict, axes=(0, 1), top_forms: int = 40, figsize=(10, 8)) -> 
     row_freq = result["row_freq"]
     sizes = 20 + 8 * row_freq / max(row_freq.max(), 1) * 10
     ax.scatter(F[:, i], F[:, j], s=sizes, c="#22a7f0", edgecolors="#115f9a", linewidths=0.8,
-               label="forms", zorder=3)
-    ax.scatter(G[:, i], G[:, j], s=120, c="#e14b31", marker="s", label="modalities", zorder=3)
+               label=_("forms"), zorder=3)
+    ax.scatter(G[:, i], G[:, j], s=120, c="#e14b31", marker="s", label=_("modalities"), zorder=3)
     contrib = result["row_contrib"][:, i] + result["row_contrib"][:, j]
     order = np.argsort(-contrib)[:top_forms]
     for k in order:
@@ -154,9 +154,9 @@ def plot_ca(result: dict, axes=(0, 1), top_forms: int = 40, figsize=(10, 8)) -> 
         ax.annotate(str(result["col_labels"][k])[:30], (G[k, i], G[k, j]), fontsize=9, color="#e14b31", zorder=4)
     ax.axhline(0, color="#cccccc", linewidth=0.8)
     ax.axvline(0, color="#cccccc", linewidth=0.8)
-    ax.set_xlabel(f"axis {i + 1} ({result['percent'][i]:.1f}%)")
-    ax.set_ylabel(f"axis {j + 1} ({result['percent'][j]:.1f}%)")
-    ax.set_title("Correspondence analysis")
+    ax.set_xlabel(f"{_('Axis')} {i + 1} ({result['percent'][i]:.1f}%)")
+    ax.set_ylabel(f"{_('Axis')} {j + 1} ({result['percent'][j]:.1f}%)")
+    ax.set_title(_("Correspondence analysis"))
     ax.legend(loc="best")
     fig.tight_layout()
     return fig

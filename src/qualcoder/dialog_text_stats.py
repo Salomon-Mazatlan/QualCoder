@@ -28,6 +28,7 @@ import qtawesome as qta
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+from .ai_async_worker import Worker
 from .GUI.ui_dialog_text_stats import Ui_DialogTextStats
 from .helpers import ExportDirectoryPathDialog, Message
 from .information import DialogInformation, lexicometry_information
@@ -48,7 +49,7 @@ from .irastats import (
 )
 from .irastats.similarity import build_graph, cooccurrence, detect_communities, draw_similarity_graph, similarity_matrix
 from .irastats.ca import ca_coordinate_rows, correspondence_analysis, lexical_table_by_variable, plot_ca
-from .irastats.reinert import draw_dendrogram, reinert_from_segments
+from .irastats.reinert import build_uci_segments, draw_dendrogram, reinert_from_segments
 from .topic_model import (
     AI_MODEL,
     DEFAULT_MODEL,
@@ -64,6 +65,11 @@ from .select_items import DialogSelectItems
 logger = logging.getLogger(__name__)
 
 LANGUAGES = ["fr", "en", "de", "es", "it", "pt"]
+
+
+class BackgroundCancelled(Exception):
+    """The user cancelled a background calculation, or another one is still running. """
+
 
 class DialogTextStats(QtWidgets.QDialog):
     """ Text statistics in the style of the IRaMuTeQ software, computed on the
@@ -106,6 +112,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self.similarity_figure = None
         self.similarity_communities = []
         self.similarity_halo = None
+        self._background_running = False
         # settings each stored result was computed with, keyed by result name
         self._result_settings = {}
 
@@ -199,9 +206,9 @@ class DialogTextStats(QtWidgets.QDialog):
         self.comboBox_sim_method.addItem(_("Jaccard index"), "jaccard")
         self.comboBox_sim_method.addItem("chi2", "chi2")
         self.comboBox_sim_halo.addItem("")
-        self.comboBox_bertopic_unit.addItem(_("Coded segments"), "segments")
+        self.comboBox_bertopic_unit.addItem(_("Corpus segments"), "segments")
         self.comboBox_bertopic_unit.addItem(_("Whole documents"), "documents")
-        self.comboBox_bertopic_unit.addItem(_("Initial context unit (~40 occurrences)"), "uci")
+        self.comboBox_bertopic_unit.addItem(_("Initial context units (Reinert size)"), "uci")
         self.comboBox_bertopic_model.addItems([DEFAULT_MODEL, AI_MODEL])
         self._fill_variable_combo(self.comboBox_stats_variable)
         self._fill_variable_combo(self.comboBox_ca_variable)
@@ -539,11 +546,21 @@ class DialogTextStats(QtWidgets.QDialog):
         self.parent_textEdit.append(msg)
 
     def available_variables(self):
-        """ Variables available in the current corpus, for the analysis tabs. """
+        """ Variables of the current corpus, or of the project while no corpus has
+        been built yet (so opening the dialog does not load every document). """
 
-        if not self.segments and not self.get_segments():
-            return []
-        return available_variables(self.segments)
+        if self.segments:
+            return available_variables(self.segments)
+        return self._project_variables()
+
+    def _project_variables(self) -> list:
+        variables = {"case", "code", "document"}
+        cur = self.app.conn.cursor()
+        cur.execute("select name, caseOrFile from attribute_type")
+        for name, attribute_kind in cur.fetchall():
+            if attribute_kind in ("file", "case"):
+                variables.add(f"{attribute_kind}:{name}")
+        return sorted(variables)
 
     def _fill_variable_combo(self, combo: QtWidgets.QComboBox):
         """ Fill a partition variable combo: "none" plus the corpus variables. """
@@ -552,6 +569,64 @@ class DialogTextStats(QtWidgets.QDialog):
         combo.addItem(_("None"), "")
         for variable in self.available_variables():
             combo.addItem(variable, variable)
+
+    @staticmethod
+    def _class_label(class_id) -> str:
+        return f"{_('Class')} {class_id}"
+
+    @staticmethod
+    def _topic_label(topic_id) -> str:
+        return f"{_('Topic')} {topic_id}"
+
+    # --- Background calculations ---
+
+    def _run_in_background(self, function, message: str):
+        """ Run function in a worker thread while a cancellable busy dialog keeps the
+        window responsive. Returns its result, re-raises its exception, or raises
+        BackgroundCancelled. A cancelled calculation finishes in the background and
+        its result is discarded. """
+
+        if self._background_running:
+            Message(self.app, _("Please wait"),
+                    _("The previous calculation is still finishing in the background. Try again in a moment.")).exec()
+            raise BackgroundCancelled()
+        outcome = {}
+        loop = QtCore.QEventLoop()
+
+        def store_result(result):
+            outcome["result"] = result
+            loop.quit()
+
+        def store_error(_exception_type, exception, _traceback):
+            outcome["error"] = exception
+            loop.quit()
+
+        def mark_finished():
+            self._background_running = False
+
+        worker = Worker(lambda signals: function())
+        worker.signals.result.connect(store_result)
+        worker.signals.error.connect(store_error)
+        worker.signals.finished.connect(mark_finished)
+        progress = QtWidgets.QProgressDialog(message, _("Cancel"), 0, 0, self)
+        progress.setWindowTitle(_("Lexicometry (text statistics)"))
+        progress.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.canceled.connect(loop.quit)
+        self._background_running = True
+        QtCore.QThreadPool.globalInstance().start(worker)
+        progress.show()
+        if not outcome:
+            loop.exec()
+        progress.canceled.disconnect(loop.quit)
+        progress.close()
+        progress.deleteLater()
+        if "error" in outcome:
+            raise outcome["error"]
+        if "result" not in outcome:
+            self.parent_textEdit.append(_("Calculation cancelled."))
+            raise BackgroundCancelled()
+        return outcome["result"]
 
     # --- Settings each result depends on ---
 
@@ -582,7 +657,9 @@ class DialogTextStats(QtWidgets.QDialog):
                                           self.spinBox_reinert_min_size.value())
 
     def _bertopic_settings(self) -> tuple:
-        return self._corpus_settings() + (self.comboBox_bertopic_unit.currentData(),
+        unit = self.comboBox_bertopic_unit.currentData()
+        uci_size = self.spinBox_reinert_size.value() if unit == "uci" else None
+        return self._corpus_settings() + (unit, uci_size,
                                           self.comboBox_bertopic_model.currentText().strip(),
                                           self.spinBox_bertopic_min_size.value(),
                                           self.spinBox_bertopic_top_words.value())
@@ -813,7 +890,7 @@ class DialogTextStats(QtWidgets.QDialog):
             if variable == "__segments__":
                 matrix = table.active_matrix
                 row_labels = list(table.active_forms)
-                col_labels = [f"seg{i + 1}" for i in range(matrix.shape[1])]
+                col_labels = [f"{_('seg')}{i + 1}" for i in range(matrix.shape[1])]
             else:
                 row_labels, col_labels, matrix = lexical_table_by_variable(table, variable)
             result = correspondence_analysis(matrix, row_labels=row_labels, col_labels=col_labels)
@@ -898,16 +975,20 @@ class DialogTextStats(QtWidgets.QDialog):
             Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
             return False
         settings = self._reinert_settings()
+        segments = list(self.segments)
+        parameters = {
+            "size": self.spinBox_reinert_size.value(),
+            "min_freq": self.spinBox_reinert_min_freq.value(),
+            "max_classes": self.spinBox_reinert_max_classes.value(),
+            "min_class_size": self.spinBox_reinert_min_size.value(),
+            "language": self.comboBox_language.currentText(),
+            "stem": self.checkBox_stem.isChecked(),
+        }
         try:
-            result = reinert_from_segments(
-                self.segments,
-                size=self.spinBox_reinert_size.value(),
-                min_freq=self.spinBox_reinert_min_freq.value(),
-                max_classes=self.spinBox_reinert_max_classes.value(),
-                min_class_size=self.spinBox_reinert_min_size.value(),
-                language=self.comboBox_language.currentText(),
-                stem=self.checkBox_stem.isChecked(),
-            )
+            result = self._run_in_background(lambda: reinert_from_segments(segments, **parameters),
+                                             _("Calculating the Reinert classification - please wait..."))
+        except BackgroundCancelled:
+            return False
         except Exception as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
@@ -916,7 +997,7 @@ class DialogTextStats(QtWidgets.QDialog):
         self._result_settings["reinert"] = settings
         for cls in result["classes"]:
             top_forms = ", ".join(p["forme"] for p in cls["profile"][:5])
-            item = QtWidgets.QTreeWidgetItem([f"class {cls['id']}", str(cls["size"]),
+            item = QtWidgets.QTreeWidgetItem([self._class_label(cls['id']), str(cls["size"]),
                                               f"{cls['chi2']:.2f}", top_forms])
             item.setData(0, QtCore.Qt.ItemDataRole.UserRole, cls["id"])
             self.treeWidget_reinert.addTopLevelItem(item)
@@ -966,19 +1047,19 @@ class DialogTextStats(QtWidgets.QDialog):
             writer.writerow([])
             writer.writerow([_("Class"), _("Initial context unit"), "chi2", _("Characteristic forms")])
             for cls in result["classes"]:
-                writer.writerow([f"class {cls['id']}", cls["size"], round(cls["chi2"], 6),
+                writer.writerow([self._class_label(cls['id']), cls["size"], round(cls["chi2"], 6),
                                  " | ".join(f"{p['forme']} ({p['valeur']:.2f})" for p in cls["profile"][:20])])
             writer.writerow([])
             writer.writerow([_("Class"), _("Form"), _("Frequency"), "chi2", _("Signed value")])
             for cls in result["classes"]:
                 for p in cls["profile"]:
-                    writer.writerow([f"class {cls['id']}", p["forme"], p["frequence"],
+                    writer.writerow([self._class_label(cls['id']), p["forme"], p["frequence"],
                                      round(p["chi2"], 6), round(p["valeur"], 6)])
             writer.writerow([])
             writer.writerow([_("Class"), _("Representative initial context units")])
             for cls in result["classes"]:
                 for rep in cls["representative_ucis"]:
-                    writer.writerow([f"class {cls['id']}", rep["text"]])
+                    writer.writerow([self._class_label(cls['id']), rep["text"]])
         msg = _("Reinert classification exported to: ") + filepath
         Message(self.app, _("CSV export"), msg).exec()
         self.parent_textEdit.append(msg)
@@ -1015,58 +1096,50 @@ class DialogTextStats(QtWidgets.QDialog):
         self._result_settings.pop("bertopic", None)
         self.tableWidget_bertopic.setRowCount(0)
         self.tableWidget_bertopic_dist.setRowCount(0)
-        if not self.get_segments():  # always rebuild: the selection may have changed
-            return False
-        if not self.segments:
-            Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
-            return False
         settings = self._bertopic_settings()
         model_name = self.comboBox_bertopic_model.currentText().strip() or DEFAULT_MODEL
         unit = self.comboBox_bertopic_unit.currentData()
-        # busy pop-up: the first run downloads the BERT model and can take minutes
-        progress = QtWidgets.QProgressDialog(
-            _("Loading the BERT model and computing the topics.\n"
-              "The first run downloads the model and can take several minutes - please wait..."),
-            "", 0, 0, self)
-        progress.setWindowTitle(_("Topics"))
-        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.show()
-        QtWidgets.QApplication.processEvents()
         try:
-            try:
-                if unit == "documents":
-                    segments = build_document_segments(self.app.conn, file_ids=self.file_ids or None)
-                elif unit == "uci":
-                    from .irastats.reinert import build_uci_segments
-                    segments = build_uci_segments(self.segments, size=40)
-                else:
-                    segments = self.segments
-                if not segments:
-                    Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
-                    return False
-                result = bertopic_analysis(
-                    segments,
-                    model_name=model_name,
-                    min_cluster_size=self.spinBox_bertopic_min_size.value(),
-                    top_n=self.spinBox_bertopic_top_words.value(),
-                    language=self.comboBox_language.currentText(),
-                    stem=self.checkBox_stem.isChecked(),
-                )
-            except ImportError as err:
-                logger.error(err)
-                Message(self.app, _("BERT embeddings unavailable"),
-                        _("BERTopic needs the sentence-transformers and torch packages "
-                          "(pip install sentence-transformers torch).") + "\n" + str(err),
-                        "warning").exec()
+            if unit == "documents":
+                segments = build_document_segments(self.app.conn, file_ids=self.file_ids or None)
+            elif self.get_segments():  # always rebuild: the selection may have changed
+                segments = self.segments
+                if unit == "uci":
+                    segments = build_uci_segments(segments, size=self.spinBox_reinert_size.value())
+            else:
                 return False
-            except Exception as err:
-                logger.error(err)
-                Message(self.app, _("Error"), str(err), "warning").exec()
-                return False
-        finally:
-            progress.close()
-            QtWidgets.QApplication.processEvents()
+        except Exception as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return False
+        if not segments:
+            Message(self.app, _("Nothing found"), _("No coded segments or documents found")).exec()
+            return False
+        parameters = {
+            "model_name": model_name,
+            "min_cluster_size": self.spinBox_bertopic_min_size.value(),
+            "top_n": self.spinBox_bertopic_top_words.value(),
+            "language": self.comboBox_language.currentText(),
+            "stem": self.checkBox_stem.isChecked(),
+        }
+        try:
+            result = self._run_in_background(
+                lambda: bertopic_analysis(segments, **parameters),
+                _("Loading the BERT model and computing the topics.\n"
+                  "The first run downloads the model and can take several minutes - please wait..."))
+        except BackgroundCancelled:
+            return False
+        except ImportError as err:
+            logger.error(err)
+            Message(self.app, _("BERT embeddings unavailable"),
+                    _("BERTopic needs the sentence-transformers and torch packages "
+                      "(pip install sentence-transformers torch).") + "\n" + str(err),
+                    "warning").exec()
+            return False
+        except Exception as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return False
         self.bertopic_result = result
         self._bertopic_segment_variables = [segment["variables"] for segment in segments]
         self._result_settings["bertopic"] = settings
@@ -1074,7 +1147,7 @@ class DialogTextStats(QtWidgets.QDialog):
         for row, topic in enumerate(result["topics"]):
             words = ", ".join(f"{w} ({s:.3f})" for w, s in topic["top_words"])
             rep = topic["representative_texts"][0][:120] if topic["representative_texts"] else ""
-            values = [f"topic {topic['topic']}", topic["size"], words, rep]
+            values = [self._topic_label(topic['topic']), topic["size"], words, rep]
             for col, value in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(str(value))
                 item.setFlags(item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
@@ -1109,7 +1182,7 @@ class DialogTextStats(QtWidgets.QDialog):
         modalities, topic_ids, counts = self.bertopic_distribution
         self.tableWidget_bertopic_dist.setColumnCount(1 + len(topic_ids))
         self.tableWidget_bertopic_dist.setHorizontalHeaderLabels(
-            [variable] + [f"topic {topic}" for topic in topic_ids])
+            [variable] + [self._topic_label(topic) for topic in topic_ids])
         self.tableWidget_bertopic_dist.setRowCount(len(modalities))
         for i, modality in enumerate(modalities):
             item = QtWidgets.QTableWidgetItem(modality)
@@ -1173,12 +1246,12 @@ class DialogTextStats(QtWidgets.QDialog):
             for topic in result["topics"]:
                 words = " | ".join(f"{w} ({s:.4f})" for w, s in topic["top_words"])
                 rep = topic["representative_texts"][0] if topic["representative_texts"] else ""
-                writer.writerow([f"topic {topic['topic']}", topic["size"], words, rep])
+                writer.writerow([self._topic_label(topic['topic']), topic["size"], words, rep])
             if self.bertopic_distribution is not None:
                 modalities, topic_ids, counts = self.bertopic_distribution
                 writer.writerow([])
                 writer.writerow([_("Distribution by variable") + ": " + self.bertopic_distribution_variable]
-                                + [f"topic {topic}" for topic in topic_ids])
+                                + [self._topic_label(topic) for topic in topic_ids])
                 for i, modality in enumerate(modalities):
                     writer.writerow([modality] + [int(c) for c in counts[i]])
         msg = _("BERTopic topics exported to: ") + filepath
@@ -1221,7 +1294,7 @@ class DialogTextStats(QtWidgets.QDialog):
         if communities:
             info += " | " + _("Communities: ") + str(len(communities))
             for i, community in enumerate(communities):
-                lines.append(f"community {i + 1}: " + ", ".join(sorted(community)))
+                lines.append(f"{_('Community')} {i + 1}: " + ", ".join(sorted(community)))
         self.textBrowser_sim.setPlainText("\n".join(lines))
         self.label_sim_info.setText(info)
         # refill the halo combo with the graph forms, keeping the current selection if possible

@@ -61,6 +61,18 @@ def split_sentences(text: str) -> list:
     return [part for part in SENTENCE_SPLIT_RE.split(text or "") if part.strip()]
 
 
+def _sentence_spans(text: str) -> list:
+    """(start, end) of each sentence of text, as split by split_sentences. """
+
+    spans = []
+    start = 0
+    for separator in SENTENCE_SPLIT_RE.finditer(text):
+        spans.append((start, separator.start()))
+        start = separator.end()
+    spans.append((start, len(text)))
+    return [(s, e) for s, e in spans if text[s:e].strip()]
+
+
 def split_uci(text: str, size: int = 40) -> list:
     """Split a text into UCI (intermediate context units) of about `size`
     occurrences, cut at sentence boundaries when possible; a sentence longer
@@ -70,31 +82,42 @@ def split_uci(text: str, size: int = 40) -> list:
         text: raw text
         size: target number of occurrences per UCI (IRaMuTeQ default ~40)
     Returns:
-        List of UCI texts (normalised: tokens joined by single spaces).
+        List of UCI texts, as written in the source (punctuation kept).
     """
 
     if size < 1:
         raise ValueError("size must be >= 1")
-    ucis = []
-    current = []
-    for sentence in split_sentences(text):
-        tokens = TOKEN_RE.findall(sentence)
+    text = text or ""
+    units = []  # [first token start, end, token count]
+    current = None
+    for sentence_start, sentence_end in _sentence_spans(text):
+        tokens = list(TOKEN_RE.finditer(text, sentence_start, sentence_end))
         if not tokens:
             continue
+        sentence = text[sentence_start:sentence_end]
+        sentence_end = sentence_start + len(sentence.rstrip())
+        # keep opening punctuation such as "¿" or quotes
+        sentence_start += len(sentence) - len(sentence.lstrip())
         if len(tokens) > size:
             if current:
-                ucis.append(current)
-                current = []
+                units.append(current)
+                current = None
             for i in range(0, len(tokens), size):
-                ucis.append(tokens[i:i + size])
-        elif current and len(current) + len(tokens) > size:
-            ucis.append(current)
-            current = tokens
+                chunk = tokens[i:i + size]
+                start = sentence_start if i == 0 else chunk[0].start()
+                end = sentence_end if i + size >= len(tokens) else chunk[-1].end()
+                units.append([start, end, len(chunk)])
+        elif current and current[2] + len(tokens) > size:
+            units.append(current)
+            current = [sentence_start, sentence_end, len(tokens)]
+        elif current:
+            current[1] = sentence_end
+            current[2] += len(tokens)
         else:
-            current += tokens
+            current = [sentence_start, sentence_end, len(tokens)]
     if current:
-        ucis.append(current)
-    return [" ".join(tokens) for tokens in ucis]
+        units.append(current)
+    return [text[start:end] for start, end, _count in units]
 
 
 def build_uci_segments(segments: list, size: int = 40) -> list:
@@ -308,7 +331,7 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
     for j, cls_id in enumerate(class_of_uci):
         agg[:, col_index[str(cls_id)]] += dense[:, j]
     ca = correspondence_analysis(sparse.csr_matrix(agg), row_labels=forms,
-                                 col_labels=[f"class {c['id']}" for c in classes])
+                                 col_labels=[f"{_('Class')} {c['id']}" for c in classes])
 
     return {
         "n_classes": len(classes),
@@ -389,7 +412,8 @@ def draw_dendrogram(result: dict, figsize=(10, 7), top_forms: int = 5):
         positive = [p for p in cls["profile"] if p["valeur"] > 0]
         shown = positive[:top_forms] if positive else cls["profile"][:top_forms]
         # horizontal block under the class label, as in the IRaMuTeQ dendrogram
-        label = f"class {cls['id']} ({cls['size']} initial context units)\n" + "\n".join(str(p["forme"])[:30] for p in shown)
+        label = (f"{_('Class')} {cls['id']} ({cls['size']} " + _("initial context units") + ")\n"
+                 + "\n".join(str(p["forme"])[:30] for p in shown))
         ax.annotate(label, (x, 0.0), fontsize=8, rotation=0, ha="center", va="top",
                     color=color_of(leaf), annotation_clip=False)
     ax.set_ylabel("chi2")

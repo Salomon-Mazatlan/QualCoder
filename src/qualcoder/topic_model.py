@@ -37,6 +37,7 @@ dependency-light default.
 """
 
 import logging
+import os
 
 import numpy as np
 
@@ -46,15 +47,34 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 AI_MODEL = "intfloat/multilingual-e5-large"  # downloaded by QualCoder's AI setup
+# same folder as AiVectorstore.cache_folder (ai_vectorstore.py)
+AI_MODELS_FOLDER = os.path.join(os.path.expanduser("~"), ".cache", "torch", "sentence_transformers")
+
+
+def local_model_path(model_name: str):
+    """Folder of a model already downloaded by QualCoder's AI setup, or None. """
+
+    folder = os.path.join(AI_MODELS_FOLDER, model_name.replace("/", "_"))
+    if os.path.isfile(os.path.join(folder, "modules.json")) or os.path.isfile(os.path.join(folder, "config.json")):
+        return folder
+    return None
+
+
+def is_e5_model(model_name: str) -> bool:
+    """E5 models expect a "passage: " prefix on the texts to embed. """
+
+    return "e5" in model_name.lower().split("/")[-1].split("-")
 
 
 def compute_embeddings(texts: list, model_name: str = DEFAULT_MODEL) -> np.ndarray:
     """BERT-based sentence embeddings with sentence-transformers (lazy import).
 
+    Uses the local copy downloaded by QualCoder's AI setup when there is one.
     Raises ImportError with a clear message when sentence-transformers is not
     available (e.g. AI features not set up).
     """
 
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     try:
         from sentence_transformers import SentenceTransformer
     except ImportError as err:
@@ -62,8 +82,11 @@ def compute_embeddings(texts: list, model_name: str = DEFAULT_MODEL) -> np.ndarr
             "sentence-transformers is required for BERT embeddings "
             "(it is installed with QualCoder's AI features)."
         ) from err
-    model = SentenceTransformer(model_name)
-    return np.asarray(model.encode(list(texts), show_progress_bar=False), dtype=float)
+    model = SentenceTransformer(local_model_path(model_name) or model_name)
+    texts = list(texts)
+    if is_e5_model(model_name):
+        texts = ["passage: " + text for text in texts]
+    return np.asarray(model.encode(texts, show_progress_bar=False), dtype=float)
 
 
 def _kmeans_numpy(X: np.ndarray, k: int, seed: int = 42, max_iter: int = 100) -> np.ndarray:
@@ -225,7 +248,7 @@ def bertopic_analysis(segments: list, model_name: str = DEFAULT_MODEL, n_cluster
                                 min_cluster_size=min_cluster_size, seed=seed)
     stopwords = load_stopwords(language, custom_path=custom_stopwords_path)
     if stem:
-        from .irastats.text import light_stem, normalize_tokens
+        from .irastats.text import normalize_tokens
         texts = [" ".join(normalize_tokens(tokenize(t), stopwords=stopwords, stem=True, language=language))
                  for t in texts]
         stopwords = set()
@@ -250,9 +273,9 @@ def plot_topic_sizes(result: dict, figsize=(9, 5)):
     ax = fig.add_subplot(111)
     topics = result["topics"]
     if not topics:
-        ax.set_title("BERTopic: no topics")
+        ax.set_title(_("BERTopic: no topics"))
         return fig
-    names = [f"topic {t['topic']}" for t in topics]
+    names = [f"{_('Topic')} {t['topic']}" for t in topics]
     sizes = [t["size"] for t in topics]
     ax.bar(names, sizes, color="#22a7f0", edgecolor="#115f9a")
     ax.set_ylabel(_("Documents"))
@@ -309,7 +332,7 @@ def plot_topic_distribution(modalities, topic_ids, counts, figsize=(10, 6)):
         return fig
     bottoms = np.zeros(len(modalities))
     for j, topic in enumerate(topic_ids):
-        ax.bar(modalities, counts[:, j], bottom=bottoms, label=f"topic {topic}",
+        ax.bar(modalities, counts[:, j], bottom=bottoms, label=f"{_('Topic')} {topic}",
                color=TOPIC_PALETTE[j % len(TOPIC_PALETTE)], edgecolor="white", linewidth=0.4)
         bottoms += counts[:, j]
     ax.set_ylabel(_("Documents"))

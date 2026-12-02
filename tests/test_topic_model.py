@@ -144,6 +144,49 @@ class TestTopicByVariable(unittest.TestCase):
         self.assertEqual(len(fig.axes), 1)
 
 
+class TestEmbeddingModel(unittest.TestCase):
+
+    def test_e5_detection(self):
+        from qualcoder.topic_model import AI_MODEL, DEFAULT_MODEL, is_e5_model
+        self.assertTrue(is_e5_model(AI_MODEL))
+        self.assertFalse(is_e5_model(DEFAULT_MODEL))
+
+    def test_local_model_path(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        import qualcoder.topic_model as tm
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(tm, "AI_MODELS_FOLDER", tmp):
+                self.assertIsNone(tm.local_model_path(tm.AI_MODEL))
+                folder = os.path.join(tmp, "intfloat_multilingual-e5-large")
+                os.makedirs(folder)
+                open(os.path.join(folder, "modules.json"), "w").close()
+                self.assertEqual(tm.local_model_path(tm.AI_MODEL), folder)
+
+    def test_compute_embeddings_uses_local_copy_and_e5_prefix(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        import qualcoder.topic_model as tm
+        calls = {}
+
+        class FakeModel:
+            def __init__(self, name):
+                calls["name"] = name
+
+            def encode(self, texts, show_progress_bar=False):
+                calls["texts"] = texts
+                return [[0.0, 1.0] for _ in texts]
+
+        fake_module = types.SimpleNamespace(SentenceTransformer=FakeModel)
+        with patch.dict(sys.modules, {"sentence_transformers": fake_module}), \
+                patch.object(tm, "local_model_path", return_value="/local/e5"):
+            tm.compute_embeddings(["hola"], model_name=tm.AI_MODEL)
+        self.assertEqual(calls["name"], "/local/e5")
+        self.assertEqual(calls["texts"], ["passage: hola"])
+
+
 class TestBertopicEndToEnd(unittest.TestCase):
     """Full pipeline with mocked embeddings (no sentence-transformers needed)."""
 
