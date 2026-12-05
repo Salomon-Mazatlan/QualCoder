@@ -558,8 +558,8 @@ class RisImport:
                             if fid is None:
                                 failed += 1
                                 continue
-                            # Silenced per attachment: one event after the batch
-                            self.refs_dialog.link_reference_to_files(risid, fid, notify=False)
+                            # No event and no table reload per file: once after the batch
+                            self.refs_dialog.link_reference_to_files(risid, fid, notify=False, refresh=False)
                             linked += 1
                 finally:
                     # No autoClose: close it, in a finally so a failure midway does not leave the

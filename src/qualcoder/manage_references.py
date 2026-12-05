@@ -1139,7 +1139,8 @@ class DialogReferenceManager(QtWidgets.QDialog):
             self._emit_project_table_changes(['source', 'attribute'])
         self.get_data()
 
-    def link_reference_to_files(self, ris_id:int|None=None, fid:int|None=None, notify:bool=True):
+    def link_reference_to_files(self, ris_id:int|None=None, fid:int|None=None, notify:bool=True,
+                                refresh:bool=True):
         """ Link the selected files to the selected reference.
 
         Called by:
@@ -1148,6 +1149,7 @@ class DialogReferenceManager(QtWidgets.QDialog):
         Args:
             ris_id Integer reference id , or None
             fid Integer source table id, or None
+            refresh Boolean, False skips the table reload (batch imports reload once at the end)
         """
 
         # Get reference id from first selected row, or via parameter ris_id
@@ -1217,7 +1219,8 @@ class DialogReferenceManager(QtWidgets.QDialog):
                 self.app.conn.commit()
         if notify:
             self._emit_project_table_changes(['source', 'attribute'])
-        self.get_data()
+        if refresh:
+            self.get_data()
 
     def edit_reference(self, ris_id=None):
         """ Edit selected reference.
