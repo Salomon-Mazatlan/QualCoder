@@ -86,13 +86,14 @@ def descstats_body(stats: dict, variable: str = None) -> str:
     ]
     parts.append(table_html([_("Measure"), _("Value")], summary))
     parts.append("<p><i>" + escape(_("Definitions")) + ": "
-                 + escape(_("Segments = the analysed text units (coded texts of the selected codes, or whole documents); "
+                 + escape(_("Segments = the analysed text units (coded texts of the selected codes, texts of the selected cases, or whole documents); "
                             "Occurrences = total number of words; Forms = distinct word forms after normalisation; "
-                            "Active forms = forms occurring at least the minimum frequency (rarer forms are supplementary); "
+                            "Active forms = forms used in the analyses: they reach the minimum frequency and are not function words "
+                            "(articles, pronouns, prepositions...), which are supplementary forms; "
                             "Hapax = forms occurring only once.")) + "</i></p>")
     parts.append(f"<h2>{escape(_('Frequencies (decreasing)'))}</h2>")
-    parts.append(table_html([_("Form"), _("Frequency"), _("%")],
-                            frequency_rows(stats)))
+    parts.append(table_html([_("Form"), _("Frequency"), _("%"), _("Type")],
+                            frequency_rows(stats, with_type=True)))
     if stats["hapax"]:
         parts.append(f"<h2>{escape(_('Hapax'))} ({len(stats['hapax'])})</h2>")
         parts.append(table_html([_("Form"), _("Frequency")], hapax_rows(stats)))
@@ -109,17 +110,22 @@ def descstats_html(stats: dict, variable: str = None) -> str:
     return html_page(_("Text statistics"), descstats_body(stats, variable))
 
 
-def specificites_body(results: list, variable: str = None, p_threshold: float = 0.05) -> str:
+def specificites_body(results: list, variable: str = None, p_threshold: float = 0.05,
+                      with_title: bool = True, method: str = "chi2") -> str:
     """Body fragment of the chi-square specificities report, highlighting over-represented
     (positive, .pos) and under-represented (negative, .neg) forms. """
 
-    from .specificites import specificity_rows
+    from .specificites import method_label, specificity_rows
 
-    parts = [f"<h1>{escape(_('Text statistics'))}</h1>",
-             f"<h2>{escape(_('Specificities (chi-square)'))}</h2>"]
+    parts = [f"<h1>{escape(_('Text statistics'))}</h1>"] if with_title else []
+    parts.append(f"<h2>{escape(_('Specificities (chi-square)'))}</h2>")
     if variable:
-        parts.append(f"<p>{escape(_('Partition variable'))}: {escape(variable)} - "
-                     f"{escape(_('probability threshold'))}: {p_threshold}</p>")
+        parts.append("<p>" + escape(_("Partition variable")) + f": {escape(variable)} - "
+                     + escape(_("probability threshold")) + f": {p_threshold} - "
+                     + escape(_("Method")) + f": {escape(method_label(method))}</p>")
+    if not results:
+        parts.append("<p><i>" + escape(_("No form reaches the probability threshold.")) + "</i></p>")
+        return "\n".join(parts)
     rows = specificity_rows(results)
     classes = ["pos" if r["signe"] > 0 else ("neg" if r["signe"] < 0 else "") for r in results]
     parts.append(table_html([_("Form"), _("Category"), _("Count"), _("Expected count"),
@@ -127,20 +133,21 @@ def specificites_body(results: list, variable: str = None, p_threshold: float = 
     return "\n".join(parts)
 
 
-def specificites_html(results: list, variable: str = None, p_threshold: float = 0.05) -> str:
-    """HTML report of the chi-square specificities. """
+def specificites_html(results: list, variable: str = None, p_threshold: float = 0.05,
+                      method: str = "chi2") -> str:
+    """HTML report of the specificities. """
 
-    return html_page(_("Specificities"), specificites_body(results, variable, p_threshold))
+    return html_page(_("Specificities"), specificites_body(results, variable, p_threshold, method=method))
 
 
 def statistics_html(stats: dict, results: list = None, variable: str = None,
-                    p_threshold: float = 0.05) -> str:
+                    p_threshold: float = 0.05, method: str = "chi2") -> str:
     """Single-page report with all the statistics: descending statistics plus the
     chi-square specificities (when a partition variable is selected). """
 
     body = descstats_body(stats, variable)
-    if results:
-        body += "\n" + specificites_body(results, variable, p_threshold)
+    if variable and results is not None:
+        body += "\n" + specificites_body(results, variable, p_threshold, with_title=False, method=method)
     else:
         body += ("\n<p><i>" + escape(_("Select a partition variable to also compute "
                                       "the chi-square specificities.")) + "</i></p>")

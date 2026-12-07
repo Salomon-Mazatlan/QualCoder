@@ -61,6 +61,18 @@ def split_sentences(text: str) -> list:
     return [part for part in SENTENCE_SPLIT_RE.split(text or "") if part.strip()]
 
 
+def _sentence_spans(text: str) -> list:
+    """(start, end) of each sentence of text, as split by split_sentences. """
+
+    spans = []
+    start = 0
+    for separator in SENTENCE_SPLIT_RE.finditer(text):
+        spans.append((start, separator.start()))
+        start = separator.end()
+    spans.append((start, len(text)))
+    return [(s, e) for s, e in spans if text[s:e].strip()]
+
+
 def split_uci(text: str, size: int = 40) -> list:
     """Split a text into segments of about `size`
     occurrences, cut at sentence boundaries when possible; a sentence longer
@@ -70,31 +82,42 @@ def split_uci(text: str, size: int = 40) -> list:
         text: raw text
         size: target number of occurrences per UCI (IRaMuTeQ default ~40)
     Returns:
-        List of UCI texts (normalised: tokens joined by single spaces).
+        List of UCI texts, as written in the source (punctuation kept).
     """
 
     if size < 1:
         raise ValueError("size must be >= 1")
-    ucis = []
-    current = []
-    for sentence in split_sentences(text):
-        tokens = TOKEN_RE.findall(sentence)
+    text = text or ""
+    units = []  # [first token start, end, token count]
+    current = None
+    for sentence_start, sentence_end in _sentence_spans(text):
+        tokens = list(TOKEN_RE.finditer(text, sentence_start, sentence_end))
         if not tokens:
             continue
+        sentence = text[sentence_start:sentence_end]
+        sentence_end = sentence_start + len(sentence.rstrip())
+        # keep opening punctuation such as "¿" or quotes
+        sentence_start += len(sentence) - len(sentence.lstrip())
         if len(tokens) > size:
             if current:
-                ucis.append(current)
-                current = []
+                units.append(current)
+                current = None
             for i in range(0, len(tokens), size):
-                ucis.append(tokens[i:i + size])
-        elif current and len(current) + len(tokens) > size:
-            ucis.append(current)
-            current = tokens
+                chunk = tokens[i:i + size]
+                start = sentence_start if i == 0 else chunk[0].start()
+                end = sentence_end if i + size >= len(tokens) else chunk[-1].end()
+                units.append([start, end, len(chunk)])
+        elif current and current[2] + len(tokens) > size:
+            units.append(current)
+            current = [sentence_start, sentence_end, len(tokens)]
+        elif current:
+            current[1] = sentence_end
+            current[2] += len(tokens)
         else:
-            current += tokens
+            current = [sentence_start, sentence_end, len(tokens)]
     if current:
-        ucis.append(current)
-    return [" ".join(tokens) for tokens in ucis]
+        units.append(current)
+    return [text[start:end] for start, end, _count in units]
 
 
 def build_uci_segments(segments: list, size: int = 40) -> list:
@@ -197,9 +220,12 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
             2 * min_class_size UCI
         max_iter: maximum reassignment iterations per split
     Returns:
-        dict with n_classes, uci_texts, class_of_uci, chi2, df, chi2_ratio,
-        classes (list of dicts: id, uci_indices, size, chi2, profile, representative_ucis),
-        tree, ca (correspondence analysis of forms x classes), params.
+        dict with n_classes, uci_texts, class_of_uci (0 = unclassified), chi2, df,
+        chi2_ratio, n_classified, classified_percent, classes (list of dicts: id,
+        uci_indices, size, chi2, profile, representative_ucis), tree, ca
+        (correspondence analysis of forms x classes), params.
+        UCI without any active form cannot be classified and stay out of the
+        classes, as in IRaMuTeQ; classified_percent is the usual quality check.
     """
 
     matrix = table.active_matrix
@@ -208,7 +234,10 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
         uci_texts = list(table.segment_texts)
     n = matrix.shape[1]
     if n == 0 or matrix.shape[0] == 0:
-        raise ValueError("Empty forms x UCI matrix")
+        raise ValueError(_("No active form reaches the minimum frequency. Lower it and try again."))
+    classifiable = np.where(np.asarray(matrix.sum(axis=0)).ravel() > 0)[0].tolist()
+    if len(classifiable) < 2:
+        raise ValueError(_("Too few text segments contain active forms to classify them."))
 
     leaf_count = [0]
 
@@ -228,7 +257,7 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
                     node["children"] = [recurse(left), recurse(right)]
         return node
 
-    tree = recurse(list(range(n)))
+    tree = recurse(classifiable)
 
     # collect leaves (classes) in traversal order, keeping the parent split chi2
     leaves = []
@@ -264,10 +293,6 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
 
     # class profiles and representative UCI, via signed chi-square specificities
     # of each form for each class (form x class contingency on presence)
-    variables = [{"class": str(class_of_uci[j])} for j in range(n)]
-    profile_table = LexicalTable(forms=forms, matrix=matrix, segment_texts=uci_texts,
-                                 segment_variables=variables, active_indices=list(range(len(forms))),
-                                 supplementary_indices=[])
     for cls in classes:
         cls_id = str(cls["id"])
         profile = []
@@ -306,9 +331,10 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
     dense = matrix.toarray()
     agg = np.zeros((dense.shape[0], len(classes)), dtype=np.int64)
     for j, cls_id in enumerate(class_of_uci):
-        agg[:, col_index[str(cls_id)]] += dense[:, j]
+        if cls_id:
+            agg[:, col_index[str(cls_id)]] += dense[:, j]
     ca = correspondence_analysis(sparse.csr_matrix(agg), row_labels=forms,
-                                 col_labels=[f"class {c['id']}" for c in classes])
+                                 col_labels=[_("Class") + f" {c['id']}" for c in classes])
 
     return {
         "n_classes": len(classes),
@@ -317,6 +343,8 @@ def reinert_classification(table: LexicalTable, uci_texts: list = None, max_clas
         "chi2": chi2,
         "df": df,
         "chi2_ratio": chi2 / df,
+        "n_classified": len(classifiable),
+        "classified_percent": 100.0 * len(classifiable) / n,
         "classes": classes,
         "tree": tree,
         "ca": ca,
@@ -389,7 +417,8 @@ def draw_dendrogram(result: dict, figsize=(10, 7), top_forms: int = 5):
         positive = [p for p in cls["profile"] if p["valeur"] > 0]
         shown = positive[:top_forms] if positive else cls["profile"][:top_forms]
         # horizontal block under the class label, as in the IRaMuTeQ dendrogram
-        label = f"class {cls['id']} ({cls['size']} text segments)\n" + "\n".join(str(p["forme"])[:30] for p in shown)
+        label = (_("Class") + f" {cls['id']} ({cls['size']} " + _("text segments") + ")\n"
+                 + "\n".join(str(p["forme"])[:30] for p in shown))
         ax.annotate(label, (x, 0.0), fontsize=8, rotation=0, ha="center", va="top",
                     color=color_of(leaf), annotation_clip=False)
     ax.set_ylabel("chi2")
@@ -406,7 +435,8 @@ def draw_dendrogram(result: dict, figsize=(10, 7), top_forms: int = 5):
 def reinert_from_segments(segments: list, size: int = 40, min_freq: int = 3, max_classes: int = 10,
                           min_class_size: int = 3, max_iter: int = 100, language: str = "fr",
                           stem: bool = False, stopwords: set = None,
-                          custom_stopwords_path: str = None) -> dict:
+                          custom_stopwords_path: str = None, lemmatize: bool = False,
+                          function_words: str = "remove") -> dict:
     """Full Reinert pipeline from corpus segments: UCI segmentation, forms x UCI
     matrix of the active forms (frequency >= min_freq), then the CHD.
 
@@ -418,7 +448,8 @@ def reinert_from_segments(segments: list, size: int = 40, min_freq: int = 3, max
     if not uci_segments:
         raise ValueError("No UCI produced from the corpus")
     table = build_lexical_table(uci_segments, language=language, min_freq=min_freq, stem=stem,
-                                stopwords=stopwords, custom_stopwords_path=custom_stopwords_path)
+                                stopwords=stopwords, custom_stopwords_path=custom_stopwords_path,
+                                lemmatize=lemmatize, function_words=function_words)
     return reinert_classification(table, uci_texts=[s["text"] for s in uci_segments],
                                   max_classes=max_classes, min_class_size=min_class_size,
                                   max_iter=max_iter)

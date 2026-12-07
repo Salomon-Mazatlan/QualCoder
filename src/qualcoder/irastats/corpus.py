@@ -98,7 +98,7 @@ def _make_variables(document: str, case: str, codes: list, file_attributes: dict
 
 
 def build_coded_segments(conn, file_ids: Optional[list] = None, case_ids: Optional[list] = None,
-                         code_ids: Optional[list] = None, owner: Optional[str] = None) -> list:
+                         code_ids: Optional[list] = None, owner=None) -> list:
     """Coded text segments of the project as a list of segment dicts.
 
     Args:
@@ -106,10 +106,10 @@ def build_coded_segments(conn, file_ids: Optional[list] = None, case_ids: Option
         file_ids: restrict to these source ids (None = all files)
         case_ids: restrict to segments inside these cases (None = all)
         code_ids: restrict to these code ids (None = all codes)
-        owner: restrict to this coder name (None = all coders)
+        owner: restrict to this coder name or list of coder names (None = all coders)
     Returns:
         List of segment dicts, ordered by file and position. Segments coded with
-        several codes appear once, with all code names in "codes".
+        several codes (or by several coders) appear once, with all code names in "codes".
     """
 
     cur = conn.cursor()
@@ -118,9 +118,12 @@ def build_coded_segments(conn, file_ids: Optional[list] = None, case_ids: Option
            "from code_text join code_name on code_name.cid = code_text.cid "
            "join source on source.id = code_text.fid where 1=1 ")
     params = []
-    if owner:
+    if isinstance(owner, str) and owner:
         sql += " and code_text.owner like ? "
         params.append(owner)
+    elif owner:
+        sql += f" and code_text.owner in ({_in_clause(owner)}) "
+        params += list(owner)
     if file_ids:
         sql += f" and code_text.fid in ({_in_clause(file_ids)}) "
         params += list(file_ids)
@@ -156,7 +159,8 @@ def build_coded_segments(conn, file_ids: Optional[list] = None, case_ids: Option
             }
             by_location[key] = segment
             segments.append(segment)
-        by_location[key]["codes"].append(codename)
+        if codename not in by_location[key]["codes"]:
+            by_location[key]["codes"].append(codename)
 
     for segment in segments:
         caseid, casename = _case_for_segment(conn, segment["fid"], segment["pos0"], segment["pos1"],
@@ -208,8 +212,85 @@ def build_document_segments(conn, file_ids: Optional[list] = None) -> list:
     return segments
 
 
+def build_case_segments(conn, case_ids: list, file_ids: Optional[list] = None) -> list:
+    """Text assigned to the given cases, one segment per case text range.
+
+    Args:
+        conn: sqlite connection of the App object (self.app.conn)
+        case_ids: cases to include
+        file_ids: restrict to these source ids (None = all text files)
+    Returns:
+        List of segment dicts with kind "case", ordered by case, file and position.
+    """
+
+    if not case_ids:
+        return []
+    cur = conn.cursor()
+    sql = ("select case_text.caseid, cases.name, source.id, source.name, source.fulltext, "
+           "case_text.pos0, case_text.pos1 "
+           "from case_text join cases on cases.caseid = case_text.caseid "
+           "join source on source.id = case_text.fid "
+           "where source.fulltext is not null "
+           f"and case_text.caseid in ({_in_clause(case_ids)}) ")
+    params = list(case_ids)
+    if file_ids:
+        sql += f" and source.id in ({_in_clause(file_ids)}) "
+        params += list(file_ids)
+    sql += " order by lower(cases.name), cases.caseid, lower(source.name), source.id, case_text.pos0, case_text.pos1"
+    cur.execute(sql, params)
+    # merge overlapping ranges of the same case in the same file, so no text is counted twice
+    ranges = []
+    for caseid, casename, fid, filename, fulltext, pos0, pos1 in cur.fetchall():
+        previous = ranges[-1] if ranges else None
+        if previous and previous[0] == caseid and previous[2] == fid and pos0 < previous[6]:
+            previous[6] = max(previous[6], pos1)
+            continue
+        ranges.append([caseid, casename, fid, filename, fulltext, pos0, pos1])
+    segments = []
+    for caseid, casename, fid, filename, fulltext, pos0, pos1 in ranges:
+        text = fulltext[pos0:pos1]
+        if not text.strip():
+            continue
+        segments.append({
+            "kind": "case",
+            "ctid": None,
+            "fid": fid,
+            "document": filename,
+            "codes": [],
+            "case": casename,
+            "caseid": caseid,
+            "pos0": pos0,
+            "pos1": pos1,
+            "text": text,
+            "variables": _make_variables(filename, casename, [],
+                                         _attributes_for(conn, "file", fid),
+                                         _attributes_for(conn, "case", caseid)),
+        })
+    return segments
+
+
+def count_overlapping_segments(segments: list) -> int:
+    """Number of segments whose text overlaps another segment of the same file
+    (their shared words are counted more than once in the lexical table). """
+
+    overlapping = set()
+    by_file = {}
+    for index, segment in enumerate(segments):
+        by_file.setdefault(segment.get("fid"), []).append(index)
+    for indices in by_file.values():
+        indices.sort(key=lambda i: (segments[i].get("pos0", 0), segments[i].get("pos1", 0)))
+        furthest_end, furthest_index = None, None
+        for i in indices:
+            pos0, pos1 = segments[i].get("pos0", 0), segments[i].get("pos1", 0)
+            if furthest_end is not None and pos0 < furthest_end:
+                overlapping.update((i, furthest_index))
+            if furthest_end is None or pos1 > furthest_end:
+                furthest_end, furthest_index = pos1, i
+    return len(overlapping)
+
+
 def build_segments(conn, file_ids: Optional[list] = None, case_ids: Optional[list] = None,
-                   code_ids: Optional[list] = None, owner: Optional[str] = None,
+                   code_ids: Optional[list] = None, owner=None,
                    include_documents: bool = False) -> list:
     """Constitute the analysable corpus (equivalent of an IRaMuTeQ corpus).
 

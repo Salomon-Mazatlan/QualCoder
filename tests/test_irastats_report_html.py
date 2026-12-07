@@ -46,8 +46,9 @@ class TestReportHtml(unittest.TestCase):
         html = statistics_html(stats, results, variable="code", p_threshold=0.05)
         # one single page containing both sections
         self.assertEqual(html.count("<html>"), 1)
+        self.assertEqual(html.count("<h1>"), 1)
         self.assertIn("Text statistics", html)
-        self.assertIn("Specificities", html)
+        self.assertIn("Specificities (chi-square)", html)
 
     def test_statistics_html_without_variable(self):
         _, stats, _ = make_stats()
@@ -55,6 +56,13 @@ class TestReportHtml(unittest.TestCase):
         self.assertIn("Text statistics", html)
         self.assertIn("Select a partition variable", html)
         self.assertNotIn("Specificities (chi-square)", html)
+
+    def test_statistics_html_variable_without_significant_forms(self):
+        _, stats, _ = make_stats()
+        html = statistics_html(stats, [], variable="code")
+        self.assertIn("Specificities (chi-square)", html)
+        self.assertIn("No form reaches the probability threshold", html)
+        self.assertNotIn("Select a partition variable", html)
 
 
 if __name__ == "__main__":

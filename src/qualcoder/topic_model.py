@@ -37,24 +37,241 @@ dependency-light default.
 """
 
 import logging
+import os
 
 import numpy as np
 
-from .irastats.text import load_stopwords, tokenize
+from .irastats.function_words import load_function_words
+from .irastats.text import tokenize
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 AI_MODEL = "intfloat/multilingual-e5-large"  # downloaded by QualCoder's AI setup
+# same folder as AiVectorstore.cache_folder (ai_vectorstore.py)
+AI_MODELS_FOLDER = os.path.join(os.path.expanduser("~"), ".cache", "torch", "sentence_transformers")
+# same files as AiVectorstore.model_files, so the AI features and Topics share one copy
+E5_MODEL_FILES = [
+    "1_Pooling/config.json", ".gitattributes", "config.json", "modules.json", "pytorch_model.bin",
+    "README.md", "sentence_bert_config.json", "sentencepiece.bpe.model", "special_tokens_map.json",
+    "tokenizer.json", "tokenizer_config.json",
+]
+WEIGHT_FILES = ("model.safetensors", "pytorch_model.bin")
+
+
+class ModelNotDownloaded(RuntimeError):
+    """The embedding model is not on this computer; Topics never downloads it on its own. """
+
+
+class DownloadCancelled(Exception):
+    """The user cancelled a model download. """
+
+
+def embedding_models() -> list:
+    """Models offered in Topics, with what they are good for. """
+
+    return [
+        {"name": DEFAULT_MODEL, "repo_id": "sentence-transformers/" + DEFAULT_MODEL, "size": "470 MB",
+         "description": _("Light multilingual model (50+ languages). Fast, and good enough for most corpora. "
+                          "Recommended to start.")},
+        {"name": AI_MODEL, "repo_id": AI_MODEL, "size": "2.2 GB",
+         "description": _("Large multilingual model: more precise topics, but slower and heavier. It is the model "
+                          "of QualCoder's AI features, so one download serves both.")},
+    ]
+
+
+def model_repo_id(model_name: str) -> str:
+    for model in embedding_models():
+        if model["name"] == model_name:
+            return model["repo_id"]
+    return model_name if "/" in model_name else "sentence-transformers/" + model_name
+
+
+def hub_cache_folder() -> str:
+    """Hugging Face cache, where sentence-transformers keeps the models it downloads. """
+
+    try:
+        from huggingface_hub import constants
+        return constants.HF_HUB_CACHE
+    except ImportError:
+        return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+
+
+def _uses_qualcoder_folder(model_name: str) -> bool:
+    """e5 lives in QualCoder's AI folder (one copy for Topics and the AI features). """
+
+    return model_repo_id(model_name) == AI_MODEL
+
+
+def model_folder(model_name: str) -> str:
+    """Where a model is downloaded: QualCoder's AI folder for e5, the Hugging Face cache otherwise. """
+
+    repo_id = model_repo_id(model_name)
+    if _uses_qualcoder_folder(model_name):
+        return os.path.join(AI_MODELS_FOLDER, repo_id.replace("/", "_"))
+    return os.path.join(hub_cache_folder(), "models--" + repo_id.replace("/", "--"))
+
+
+def _qualcoder_folders(model_name: str) -> list:
+    """Model folders in QualCoder's AI folder, including those of older sentence-transformers versions. """
+
+    folders = [os.path.join(AI_MODELS_FOLDER, model_repo_id(model_name).replace("/", "_")),
+               os.path.join(AI_MODELS_FOLDER, model_name.replace("/", "_"))]
+    return list(dict.fromkeys(folders))
+
+
+def _is_complete_model_folder(folder: str) -> bool:
+    has_config = all(os.path.isfile(os.path.join(folder, name)) for name in ("config.json", "modules.json"))
+    has_weights = any(os.path.isfile(os.path.join(folder, name)) for name in WEIGHT_FILES)
+    return has_config and has_weights
+
+
+def local_model_path(model_name: str):
+    """Folder of a fully downloaded model, or None. Looks in QualCoder's AI folder,
+    then in the Hugging Face cache, without any network access. """
+
+    for folder in _qualcoder_folders(model_name):
+        if _is_complete_model_folder(folder):
+            return folder
+    try:
+        from huggingface_hub import snapshot_download
+        folder = snapshot_download(model_repo_id(model_name), local_files_only=True)
+    except Exception:  # not cached, or huggingface_hub missing
+        return None
+    return folder if _is_complete_model_folder(folder) else None
+
+
+def model_storage_folder(model_name: str) -> str:
+    """Folder holding all the files of a model (the one to show, open or delete). """
+
+    path = local_model_path(model_name)
+    if path is None:
+        return model_folder(model_name)
+    if path in _qualcoder_folders(model_name):
+        return path
+    return os.path.dirname(os.path.dirname(path))  # <cache>/models--org--name/snapshots/<revision>
+
+
+def delete_model(model_name: str) -> str:
+    """Delete the downloaded files of a model. Returns the deleted folder. """
+
+    import gc
+    import shutil
+
+    folder = os.path.normpath(model_storage_folder(model_name))
+    parent = os.path.dirname(folder)
+    in_qualcoder_folder = parent == os.path.normpath(AI_MODELS_FOLDER)
+    in_hub_cache = parent == os.path.normpath(hub_cache_folder()) and os.path.basename(folder).startswith("models--")
+    if not (in_qualcoder_folder or in_hub_cache):
+        raise ValueError("Not a model folder: " + folder)
+    gc.collect()  # releases weights mapped by an earlier calculation (locked on Windows)
+    if os.path.isdir(folder):
+        shutil.rmtree(folder)
+    return folder
+
+
+def model_files_to_download(model_name: str) -> list:
+    """Files needed to run a model: config, tokenizer, pooling and one weights file
+    (no ONNX or OpenVINO copies). Lists the repository online, except for e5. """
+
+    if model_repo_id(model_name) == AI_MODEL:
+        return list(E5_MODEL_FILES)
+    from huggingface_hub import list_repo_files
+    files = [name for name in list_repo_files(model_repo_id(model_name))
+             if ("/" not in name or name.startswith("1_Pooling/")) and not name.endswith((".h5", ".msgpack", ".ot"))]
+    if "model.safetensors" in files and "pytorch_model.bin" in files:
+        files.remove("pytorch_model.bin")
+    return files
+
+
+def _progress_class(callback, filename: str, is_cancelled):
+    """Progress bar class for hf_hub_download: reports the percentage of one file and
+    stops the download on cancel (same approach as ai_vectorstore). """
+
+    import io
+    from huggingface_hub.utils.tqdm import tqdm as HuggingFaceTqdm
+
+    class FileProgress(HuggingFaceTqdm):
+        def __init__(self, *args, **kwargs):
+            self.file_total = kwargs.get("total") or 0
+            self.file_done = kwargs.get("initial") or 0
+            self.last_percent = -1
+            kwargs.setdefault("file", io.StringIO())  # no console in the packaged app
+            super().__init__(*args, **kwargs)
+
+        def display(self, msg=None, pos=None) -> None:
+            """No terminal output: progress is shown in the dialog. """
+
+        def update(self, n=1):
+            if is_cancelled():
+                raise DownloadCancelled()
+            self.file_done += n
+            result = super().update(n)
+            if self.file_total > 0:
+                percent = min(100, round(100 * self.file_done / self.file_total))
+                if percent != self.last_percent:
+                    self.last_percent = percent
+                    callback(filename, percent)
+            return result
+
+    return FileProgress
+
+
+def _is_downloaded_file(model_name: str, filename: str) -> bool:
+    if _uses_qualcoder_folder(model_name):
+        return os.path.isfile(os.path.join(model_folder(model_name), filename))
+    from huggingface_hub import try_to_load_from_cache
+    cached = try_to_load_from_cache(model_repo_id(model_name), filename)
+    return isinstance(cached, str) and os.path.isfile(cached)
+
+
+def download_model(model_name: str, progress=None, is_cancelled=None) -> str:
+    """Download the missing files of a model (see model_folder for where).
+
+    progress(message, file_index, file_count, percent) is called from the
+    downloading thread; is_cancelled() is checked between and during files.
+    Returns the model folder. """
+
+    import inspect
+    from huggingface_hub import hf_hub_download
+
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    progress = progress or (lambda *args: None)
+    is_cancelled = is_cancelled or (lambda: False)
+    files = model_files_to_download(model_name)
+    supports_progress = "tqdm_class" in inspect.signature(hf_hub_download).parameters
+    for index, filename in enumerate(files, start=1):
+        if is_cancelled():
+            raise DownloadCancelled()
+        if _is_downloaded_file(model_name, filename):
+            continue
+        progress(filename, index, len(files), 0)
+        arguments = {"repo_id": model_repo_id(model_name), "filename": filename}
+        if _uses_qualcoder_folder(model_name):
+            arguments["local_dir"] = model_folder(model_name)
+        if supports_progress:
+            arguments["tqdm_class"] = _progress_class(
+                lambda name, percent, i=index: progress(name, i, len(files), percent), filename, is_cancelled)
+        hf_hub_download(**arguments)
+        progress(filename, index, len(files), 100)
+    return local_model_path(model_name) or model_folder(model_name)
+
+
+def is_e5_model(model_name: str) -> bool:
+    """E5 models expect a "passage: " prefix on the texts to embed. """
+
+    return "e5" in model_name.lower().split("/")[-1].split("-")
 
 
 def compute_embeddings(texts: list, model_name: str = DEFAULT_MODEL) -> np.ndarray:
     """BERT-based sentence embeddings with sentence-transformers (lazy import).
 
-    Raises ImportError with a clear message when sentence-transformers is not
-    available (e.g. AI features not set up).
+    Only uses a model already on this computer (see local_model_path) and never
+    downloads one: raises ModelNotDownloaded instead. Raises ImportError with a
+    clear message when sentence-transformers is not available.
     """
 
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     try:
         from sentence_transformers import SentenceTransformer
     except ImportError as err:
@@ -62,8 +279,14 @@ def compute_embeddings(texts: list, model_name: str = DEFAULT_MODEL) -> np.ndarr
             "sentence-transformers is required for BERT embeddings "
             "(it is installed with QualCoder's AI features)."
         ) from err
-    model = SentenceTransformer(model_name)
-    return np.asarray(model.encode(list(texts), show_progress_bar=False), dtype=float)
+    path = local_model_path(model_name)
+    if path is None:
+        raise ModelNotDownloaded(model_name)
+    model = SentenceTransformer(path)  # a local folder: no network access
+    texts = list(texts)
+    if is_e5_model(model_name):
+        texts = ["passage: " + text for text in texts]
+    return np.asarray(model.encode(texts, show_progress_bar=False), dtype=float)
 
 
 def _kmeans_numpy(X: np.ndarray, k: int, seed: int = 42, max_iter: int = 100) -> np.ndarray:
@@ -139,7 +362,7 @@ def ctfidf_topics(texts: list, labels, top_n: int = 10, stopwords: set = None,
     labels = np.asarray(labels)
     stopwords = stopwords or set()
     tokenized = [tokenize(text, lowercase=True) for text in texts]
-    tokenized = [[t for t in tokens if t not in stopwords] for tokens in tokenized]
+    tokenized = [[t for t in tokens if t not in stopwords and not t.isdigit()] for tokens in tokenized]
     unique_labels = sorted(set(labels.tolist()))
     topic_labels = [l for l in unique_labels if l != -1]
     n_topics = max(len(topic_labels), 1)
@@ -199,7 +422,8 @@ def topics_summary(texts: list, labels, top_n: int = 10, stopwords: set = None,
 
 def bertopic_analysis(segments: list, model_name: str = DEFAULT_MODEL, n_clusters: int = None,
                       min_cluster_size: int = 5, top_n: int = 10, language: str = "fr",
-                      stem: bool = False, custom_stopwords_path: str = None, seed: int = 42) -> dict:
+                      stem: bool = False, custom_stopwords_path: str = None, seed: int = 42,
+                      lemmatize: bool = False) -> dict:
     """Full BERTopic-style analysis of the corpus segments.
 
     Args:
@@ -210,6 +434,7 @@ def bertopic_analysis(segments: list, model_name: str = DEFAULT_MODEL, n_cluster
         top_n: number of top words per topic
         language: for the stopwords used in the c-TF-IDF
         stem: apply light stemming before the c-TF-IDF
+        lemmatize: use lemmas in the c-TF-IDF (optional simplemma package)
         custom_stopwords_path: optional editable stopwords file
         seed: random seed (deterministic clustering)
     Returns:
@@ -223,10 +448,11 @@ def bertopic_analysis(segments: list, model_name: str = DEFAULT_MODEL, n_cluster
     embeddings = compute_embeddings(texts, model_name=model_name)
     labels = cluster_embeddings(embeddings, n_clusters=n_clusters,
                                 min_cluster_size=min_cluster_size, seed=seed)
-    stopwords = load_stopwords(language, custom_path=custom_stopwords_path)
-    if stem:
-        from .irastats.text import light_stem, normalize_tokens
-        texts = [" ".join(normalize_tokens(tokenize(t), stopwords=stopwords, stem=True, language=language))
+    # function words only: the general stopword lists also drop content words such as "trabajo"
+    stopwords = load_function_words(language, custom_path=custom_stopwords_path)
+    if lemmatize or stem:
+        from .irastats.text import segment_tokens
+        texts = [" ".join(segment_tokens(t, language=language, stopwords=stopwords, stem=stem, lemmatize=lemmatize))
                  for t in texts]
         stopwords = set()
     topics = topics_summary(texts, labels, top_n=top_n, stopwords=stopwords, language=language)
@@ -250,9 +476,9 @@ def plot_topic_sizes(result: dict, figsize=(9, 5)):
     ax = fig.add_subplot(111)
     topics = result["topics"]
     if not topics:
-        ax.set_title("BERTopic: no topics")
+        ax.set_title(_("BERTopic: no topics"))
         return fig
-    names = [f"topic {t['topic']}" for t in topics]
+    names = [_("Topic") + f" {t['topic']}" for t in topics]
     sizes = [t["size"] for t in topics]
     ax.bar(names, sizes, color="#22a7f0", edgecolor="#115f9a")
     ax.set_ylabel(_("Documents"))
@@ -309,7 +535,7 @@ def plot_topic_distribution(modalities, topic_ids, counts, figsize=(10, 6)):
         return fig
     bottoms = np.zeros(len(modalities))
     for j, topic in enumerate(topic_ids):
-        ax.bar(modalities, counts[:, j], bottom=bottoms, label=f"topic {topic}",
+        ax.bar(modalities, counts[:, j], bottom=bottoms, label=_("Topic") + f" {topic}",
                color=TOPIC_PALETTE[j % len(TOPIC_PALETTE)], edgecolor="white", linewidth=0.4)
         bottoms += counts[:, j]
     ax.set_ylabel(_("Documents"))

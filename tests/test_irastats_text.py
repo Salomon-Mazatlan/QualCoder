@@ -18,6 +18,9 @@ class TestTokenize(unittest.TestCase):
         self.assertEqual(tokenize("L'homme porte-monnaie."), ["l", "homme", "porte-monnaie"])
         self.assertEqual(tokenize("L\u2019homme"), ["l", "homme"])
 
+    def test_words_with_apostrophe_kept_whole(self):
+        self.assertEqual(tokenize("Aujourd\u2019hui quelqu'un"), ["aujourd'hui", "quelqu'un"])
+
     def test_no_lowercase(self):
         self.assertEqual(tokenize("Le Chat", lowercase=False), ["Le", "Chat"])
 

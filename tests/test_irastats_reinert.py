@@ -6,13 +6,11 @@ import unittest
 
 import numpy as np
 
-from qualcoder.irastats.lexicon import build_lexical_table
 from qualcoder.irastats.reinert import (
     best_binary_split,
     build_uci_segments,
     chi2_contingency,
     draw_dendrogram,
-    reinert_classification,
     reinert_from_segments,
     split_sentences,
     split_uci,
@@ -28,7 +26,16 @@ class TestSplitUci(unittest.TestCase):
         text = "alpha beta. gamma delta. epsilon zeta. eta theta."
         ucis = split_uci(text, size=4)
         # sentences of 2 tokens packed by 2 -> UCI of 4 tokens, never crossing a sentence
-        self.assertEqual(ucis, ["alpha beta gamma delta", "epsilon zeta eta theta"])
+        self.assertEqual(ucis, ["alpha beta. gamma delta.", "epsilon zeta. eta theta."])
+
+    def test_uci_keeps_source_text(self):
+        text = "¿Dónde estás?  No sé, quizá en casa.\nAdiós."
+        self.assertEqual(split_uci(text, size=40), ["¿Dónde estás?  No sé, quizá en casa.\nAdiós."])
+        self.assertEqual(split_uci(text, size=5), ["¿Dónde estás?", "No sé, quizá en casa.", "Adiós."])
+        self.assertEqual(split_uci(text, size=3), ["¿Dónde estás?", "No sé, quizá", "en casa.", "Adiós."])
+
+    def test_windows_line_endings(self):
+        self.assertEqual(split_uci("uno dos.\r\ntres cuatro.\r\n", size=2), ["uno dos.", "tres cuatro."])
 
     def test_long_sentence_hard_cut(self):
         text = " ".join(f"w{i}" for i in range(10)) + "."
@@ -139,7 +146,7 @@ class TestReinertClassification(unittest.TestCase):
 
     def test_ca_forms_x_classes(self):
         ca = self.result["ca"]
-        self.assertEqual(ca["col_labels"], [f"class {c['id']}" for c in self.result["classes"]])
+        self.assertEqual(ca["col_labels"], [f"Class {c['id']}" for c in self.result["classes"]])
         self.assertGreater(ca["inertia"], 0)
 
     def test_deterministic(self):
@@ -202,20 +209,20 @@ class TestReinertClassification(unittest.TestCase):
         # binary tree with k leaves: k-1 internal nodes, 2 segments per edge
         self.assertEqual(len(ax.lines), 4 * (k - 1))
         texts = [t.get_text() for t in ax.texts]
-        self.assertTrue(any(t.startswith("class 1") for t in texts))
-        self.assertTrue(any(t.startswith("class 2") for t in texts))
+        self.assertTrue(any(t.startswith("Class 1") for t in texts))
+        self.assertTrue(any(t.startswith("Class 2") for t in texts))
         self.assertIn("chi2", ax.get_ylabel())
         # each class is labelled horizontally, in a block, with its most
         # representative forms (one per line under the class label)
         self.assertTrue(any("chat" in t for t in texts))
         self.assertTrue(any("voiture" in t for t in texts))
-        class_texts = [t for t in ax.texts if t.get_text().startswith("class")]
+        class_texts = [t for t in ax.texts if t.get_text().startswith("Class")]
         self.assertTrue(all(t.get_rotation() == 0 for t in class_texts))
         self.assertTrue(any("\nchat" in t.get_text() for t in class_texts))
         # leaf branches are colored per class (not gray), labels too
         leaf_colors = {ln.get_color() for ln in ax.lines if ln.get_color() != "#555555"}
         self.assertGreaterEqual(len(leaf_colors), 2)
-        text_colors = {t.get_color() for t in ax.texts if t.get_text().startswith("class")}
+        text_colors = {t.get_color() for t in ax.texts if t.get_text().startswith("Class")}
         self.assertGreaterEqual(len(text_colors), 2)
 
 
