@@ -46,7 +46,7 @@ from .coder_names import DialogCoderNames
 from .color_selector import DialogColorSelect
 from .color_selector import colour_ranges, show_codes_of_colour_range
 from .GUI.ui_dialog_code_image import Ui_Dialog_code_image
-from .GUI.ui_link_coded import Ui_Dialog_link_coded
+from .GUI.ui_dialog_link_coded import Ui_Dialog_link_coded
 from .GUI.ui_dialog_view_image import Ui_Dialog_view_image
 from .context_help import open_module_help
 from .move_resize_rectangle import DialogMoveResizeRectangle
@@ -2200,10 +2200,11 @@ class DialogCodeImage(QtWidgets.QDialog):
         memo = ui_link.textEdit.toPlainText()
         now_date = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         sql = ("insert into coded_links (fromtype, fromid, totype, toid, reltype, "
-                "relstrength, memo, date, owner) values (?,?,'imid',?,?,?,?,?,?)")
+                "relstrength, memo, date, owner, direction) values (?,?,'imid',?,?,?,?,?,?,?)")
         try:
             cur.execute(sql, [self.app.link_coded['fromtype'], self.app.link_coded['fromid'], item['imid'],
-                                reltype,relstrength,memo,now_date, self.app.settings['codername']])
+                                reltype,relstrength,memo,now_date, self.app.settings['codername'],
+                                ui_link.comboBox_direction.currentData()])
             self.app.conn.commit()
             self._emit_project_table_changes(["coded_links"])
         except sqlite3.IntegrityError:

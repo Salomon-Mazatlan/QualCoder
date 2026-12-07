@@ -51,7 +51,7 @@ from .helpers import Message, init_persistent_tree_header, annotations_tooltip_h
     single_line_text, DialogGetStartAndEndMarks, coding_is_shown, set_linked_filter_button_state, \
     select_file_to_save
 from .GUI.ui_dialog_code_pdf import Ui_Dialog_code_pdf
-from .GUI.ui_link_coded import Ui_Dialog_link_coded
+from .GUI.ui_dialog_link_coded import Ui_Dialog_link_coded
 from .memo import DialogMemo
 from .report_attributes import DialogSelectAttributeParameters
 from .ris import Ris
@@ -4739,10 +4739,11 @@ class DialogCodePdf(QtWidgets.QWidget):
         memo = ui_link.textEdit.toPlainText()
         now_date = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         sql = ("insert into coded_links (fromtype, fromid, totype, toid, reltype, "
-               "relstrength, memo, date, owner) values (?,?,?,?,?,?,?,?,?)")
+               "relstrength, memo, date, owner, direction) values (?,?,?,?,?,?,?,?,?,?)")
         try:
             cur.execute(sql, [self.app.link_coded['fromtype'], self.app.link_coded['fromid'], totype,
-                              selected['ref'][totype], reltype,relstrength,memo,now_date, self.app.settings['codername']])
+                              selected['ref'][totype], reltype,relstrength,memo,now_date, self.app.settings['codername'],
+                              ui_link.comboBox_direction.currentData()])
             self.app.conn.commit()
             self._emit_project_table_changes(["coded_links"])
         except sqlite3.IntegrityError:

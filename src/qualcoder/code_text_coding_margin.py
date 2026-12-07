@@ -24,9 +24,8 @@ https://qualcoder.org/
 
 import logging
 from PyQt6 import QtCore, QtGui, QtWidgets
-import qtawesome as qta
 from .color_selector import TextColor
-from .helpers import annotations_tooltip_html, coding_is_shown, segment_symbols, single_line_text
+from .helpers import ANNOTATION_SYMBOL, annotations_tooltip_html, coding_is_shown, segment_symbols, single_line_text
 from .select_linked_coded import SegmentLinkDrag
 
 
@@ -40,15 +39,25 @@ BAR_WIDTH = 3
 LANE_STEP = 10
 LABEL_STEP = 12  # Minimum vertical distance between two code names
 LOOK_BACK_BLOCKS = 200
-ANNOTATION_ICON = 'mdi6.comment-text'
 ANNOTATION_ICON_SIZE = 11
 
 
 def annotation_pixmap(color, device_pixel_ratio):
-    """ Annotation icon of the coding margins. """
+    """ Annotation symbol of the coding margins, drawn as a small picture. """
 
-    size = QtCore.QSize(ANNOTATION_ICON_SIZE, ANNOTATION_ICON_SIZE)
-    return qta.icon(ANNOTATION_ICON, color=color).pixmap(size, device_pixel_ratio)
+    pixel_size = round(ANNOTATION_ICON_SIZE * device_pixel_ratio)
+    pixmap = QtGui.QPixmap(pixel_size, pixel_size)
+    pixmap.setDevicePixelRatio(device_pixel_ratio)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pixmap)
+    font = painter.font()
+    font.setPixelSize(ANNOTATION_ICON_SIZE)
+    painter.setFont(font)
+    painter.setPen(QtGui.QColor(color))
+    painter.drawText(QtCore.QRectF(0, 0, ANNOTATION_ICON_SIZE, ANNOTATION_ICON_SIZE),
+                     QtCore.Qt.AlignmentFlag.AlignCenter, ANNOTATION_SYMBOL)
+    painter.end()
+    return pixmap
 
 
 class CodingMargin(QtWidgets.QWidget):

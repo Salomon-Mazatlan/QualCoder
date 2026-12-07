@@ -1725,7 +1725,8 @@ class CodeResizeHandle(QtWidgets.QWidget):
 
 
 LINK_SYMBOL = "\U0001F517\uFE0E"  # The variation selector asks for a monochrome glyph
-MEMO_SYMBOL = "\u2709\uFE0E"
+MEMO_SYMBOL = "\U0001F5D2\uFE0E"  # Notepad
+ANNOTATION_SYMBOL = "\u270E"  # Pencil
 
 
 def segment_symbols(segment, linked_segment_keys, with_memo=True):
