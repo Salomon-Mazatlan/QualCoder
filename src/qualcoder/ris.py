@@ -23,12 +23,15 @@ https://qualcoder.org/
 
 import datetime
 import logging
+import os
 from pathlib import Path
+import re
 import rispy
 from PyQt6 import QtWidgets
 
-from .manage_references_import import ATTACHMENT_TAGS, existing_reference_signatures, \
-    import_progress_dialog, reference_signature
+from .manage_references_import import ATTACHMENT_EXTENSIONS, ATTACHMENT_TAGS, existing_reference_signatures, \
+    file_names_for_log, import_progress_dialog, is_web_address, reference_signature, \
+    without_redundant_snapshots
 
 logger = logging.getLogger(__name__)
 
@@ -333,19 +336,14 @@ class RisImport:
         self.app = app
         self.parent_text_edit = parent_text_edit
         self.refs_dialog = refs_dialog
-        self.imported_filepath = ""
         response = QtWidgets.QFileDialog.getOpenFileNames(None, _('Select RIS or NBIB references file'),
                                                           self.app.settings['directory'],
                                                           "(*.ris *.RIS *.nbib *.txt)")  # native OS dialog
         imports = response[0]
         if imports:
-            file_path = imports[0]
-            self.imported_filepath = file_path  # Original path.
-            if file_path.endswith(".nbib"):
-                file_path = self.nbib_to_ris(file_path)
             self.create_file_attributes()
             self.create_file_placeholder_attributes()
-            self.import_ris_file(file_path)
+            self.import_ris_files(imports)
 
     def _emit_project_table_changes(self, tables):
         """Notify other open dialogs about changed project tables."""
@@ -401,15 +399,138 @@ class RisImport:
         if created:
             self._emit_project_table_changes(['attribute'])
 
-    def import_ris_file(self, filepath):
+    def import_ris_files(self, file_paths):
         """
-        Reads the .ris/.nbib file, builds the candidate reference list
-        (with reference and attachment duplicate status) and opens the preview dialog to choose
-        which to import. Inserts only the chosen ones and links all their PDF/EPUB attachments
-        (if requested). A reference may have several attachments (e.g. PDF and EPUB, or two L1
-        lines); all of them are imported. List tags: 'A1', 'A2', 'A3', 'A4', 'AU', 'KW', 'N1' #
-        authors, KW keywords, N1 Notes longtag is the extended wording of a tag tag_keys is the
-        dictionary of 2 char short tag keys (e.g. AU) and the longtag wording
+        Reads the .ris/.nbib files and opens the import dialog to choose which references to
+        import. Inserts only the chosen ones and links all their attachments (if requested).
+        Without the reference manager dialog, every reference not yet in the project is
+        imported, without attachments.
+        Args:
+            file_paths: List of String
+        """
+
+        files = []
+        not_found = []  # Attachment values cited but missing.
+        for original_path in file_paths:
+            ris_path = self.nbib_to_ris(original_path) if original_path.endswith(".nbib") else original_path
+            try:
+                rows, missing = self._read_references(ris_path, str(Path(original_path).parent), len(files))
+            except Exception as err:
+                logger.warning(f"References file not read: {original_path} : {err}")
+                rows, missing = [], []
+            if not rows:
+                self.parent_text_edit.append(_("No references found in: ") + original_path + "\n========")
+                continue
+            not_found.extend(missing)
+            files.append({"name": Path(original_path).name, "path": original_path, "rows": rows})
+        if not files:
+            return
+
+        existing_sigs = self.project_signatures()
+        if self.refs_dialog:
+            from .manage_references_import import DialogRisImport
+            dialog = DialogRisImport(self.app, self.refs_dialog, existing_sigs, files)
+            accepted = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+            chosen = sorted(dialog.chosen_rows(), key=lambda row: row["id"])  # File order
+            want_attachments = dialog.import_attachments()
+            dialog.deleteLater()  # One per import, not kept.
+            if not accepted:
+                return
+        else:
+            # No dialog: everything that is not a duplicate
+            chosen = []
+            want_attachments = False
+            for file_ in files:
+                for row in file_["rows"]:
+                    if row["signature"] and row["signature"] in existing_sigs:
+                        continue
+                    chosen.append(row)
+                    existing_sigs.add(row["signature"])
+        if not chosen:
+            return
+
+        # Insert the chosen references, one commit.
+        cur = self.app.conn.cursor()
+        cur.execute("select coalesce(max(risid), 0) from ris")
+        max_risid = cur.fetchone()[0]
+        pairs = []  # (risid, [attachment paths]).
+        for row in chosen:
+            max_risid += 1
+            for tag, longtag, value in row["triples"]:
+                cur.execute("insert into ris (risid,tag,longtag,value) values (?,?,?,?)",
+                            [max_risid, tag, longtag, value])
+            pairs.append((max_risid, row["attachment_paths"]))
+        self.app.conn.commit()
+        new_entries = len(pairs)
+        self._emit_project_table_changes(['ris'])
+        if self.refs_dialog:
+            self.refs_dialog.get_data()
+
+        # Link all attachments of each chosen reference if requested; repeated names become
+        # numbered copies.
+        linked = 0
+        failed = []  # Attachments that could not be read.
+        if want_attachments and self.refs_dialog:
+            to_link = [(risid, paths) for risid, paths in pairs if paths]
+            total = sum(len(paths) for _risid, paths in to_link)
+            if total:
+                first_name = Path(to_link[0][1][0].replace("\\", "/")).name
+                progress = import_progress_dialog(self.refs_dialog, total, first_name)
+                done = 0
+                try:
+                    for risid, paths in to_link:
+                        for path_ in paths:
+                            QtWidgets.QApplication.processEvents()
+                            done += 1
+                            progress.setValue(done)
+                            progress.setLabelText(Path(path_.replace("\\", "/")).name)
+                            try:
+                                fid = self.refs_dialog._import_attachment_file(path_, progress,
+                                                                               notify=False)
+                                if fid is not None:
+                                    # No event and no table reload per file: once after the batch
+                                    self.refs_dialog.link_reference_to_files(risid, fid, notify=False,
+                                                                             refresh=False)
+                            except Exception as err:  # One file must not stop the batch
+                                logger.warning(f"Attachment not imported: {path_} : {err}")
+                                self.app.conn.rollback()
+                                fid = None
+                            if fid is None:
+                                failed.append(path_)
+                                continue
+                            linked += 1
+                finally:
+                    # No autoClose: close it, in a finally so a failure midway does not leave the
+                    # bar stuck on screen.
+                    progress.close()
+                    progress.deleteLater()
+            if linked > 0 and getattr(self.app, "project_events", None) is not None:
+                # One event for the whole attachment batch, not one per file
+                self.app.project_events.emit_table_changes(['source', 'attribute'], source=None)
+            self.refs_dialog.get_data()
+
+        msg = _("Bibliography loaded from: ") + ", ".join(file_["path"] for file_ in files) + "\n"
+        msg += _("References imported: ") + str(new_entries)
+        if want_attachments:
+            msg += "\n" + _("Attachments linked: ") + str(linked)
+            # What did not make it is reported, instead of vanishing without a trace.
+            if failed:
+                msg += "\n" + _("Attachments not imported: ") + str(len(failed)) + file_names_for_log(failed)
+        if not_found:
+            msg += "\n" + _("Attachment files not found: ") + str(len(not_found)) + file_names_for_log(not_found)
+        self.parent_text_edit.append(msg + "\n========")
+
+    def _read_references(self, ris_path, attachments_dir, file_index):
+        """
+        Reads a RIS file into reference rows for the import dialog. A reference may have several
+        attachments (e.g. PDF and EPUB, or two L1 lines); all of them are kept.
+        Args:
+            ris_path: RIS file to read, String
+            attachments_dir: folder that relative attachment paths start from, String
+            file_index: position of the file among the files being imported, Integer
+        Returns:
+            (List of rows, list of attachment values cited but not found). A row is a dict with
+            the keys the dialog shows plus triples [(tag, longtag, value)] and attachment_paths.
         """
 
         # List tags: rispy defaults plus the link tags (attachments), so multiple
@@ -418,35 +539,13 @@ class RisImport:
         default_list_tags = getattr(rispy.RisParser, "DEFAULT_LIST_TAGS",
                                     ['A1', 'A2', 'A3', 'A4', 'AU', 'KW', 'N1', 'UR'])
         list_tags = list(default_list_tags) + list(ATTACHMENT_TAGS)
-        tag_keys = rispy.TAG_KEY_MAPPING
-        longtag_to_tag = dict((v, k) for k, v in tag_keys.items())
-        cur = self.app.conn.cursor()
-        cur.execute("select max(risid) from ris")
-        res = cur.fetchone()
-        max_risid = 0
-        if res is not None and res[0] is not None:
-            max_risid = res[0]
-        with open(filepath, 'r', encoding="utf-8", errors="surrogateescape") as ris_file:
+        longtag_to_tag = dict((v, k) for k, v in rispy.TAG_KEY_MAPPING.items())
+        with open(ris_path, 'r', encoding="utf-8", errors="surrogateescape") as ris_file:
             entries = rispy.load(ris_file, list_tags=list_tags)
-
-        # .ris folder, to resolve relative attachment paths.
-        ris_dir = str(Path(self.imported_filepath).parent) if self.imported_filepath \
-            else str(Path(filepath).parent)
-        existing_sigs = self.project_signatures()
-        cur.execute("select lower(name) from source")
-        existing_names = set(r[0] for r in cur.fetchall() if r[0] is not None)
-        seen_sigs = set()
-        seen_attach = set()
         rows = []
-        candidates = []  # paralelo a rows: Parallel: (triples, [paths]).
-        any_attachment = False
-        unresolved = 0  # Cited but missing.
-
+        pending = []  # (row, raw value) of attachments that are not at their path
         for entry in entries:
-            try:
-                del entry['id']
-            except KeyError:
-                pass
+            entry.pop('id', None)
             triples = []  # For the ris table.
             attach_values = []  # Individual attachment values.
             for longtag in entry:
@@ -469,118 +568,74 @@ class RisImport:
                 triples.append((tag, longtag, value))
             if not triples:
                 continue
-            sig = reference_signature([(t, v) for t, _lt, v in triples])
-            ref_dup = bool(sig) and (sig in existing_sigs or sig in seen_sigs)
-            if sig:
-                seen_sigs.add(sig)
-            if not self.refs_dialog and ref_dup:
-                continue  # No dialog: skip.
-            # Resolve all attachments of the reference (PDF and EPUB), without repeating paths.
-            attach_paths = []
+            tagvals = {}
+            for tag, _longtag, value in triples:
+                tagvals.setdefault(tag, value)
+            authors = [a.strip() for a in (tagvals.get('AU') or tagvals.get('A1') or "").split(";") if a.strip()]
+            creator = authors[0].split(",")[0].strip() if authors else ""
+            if len(authors) > 1:
+                creator += " et al."
+            year = re.search(r"\d{4}", tagvals.get('PY') or tagvals.get('Y1') or "")
+            type_code = tagvals.get('TY', "")
+            row = {"id": (file_index, len(rows)),
+                   "title": tagvals.get('TI') or tagvals.get('T1') or tagvals.get('ST') or _("(untitled)"),
+                   "creator": creator, "year": year.group(0) if year else "",
+                   "type": ref_types.get(type_code, type_code), "attachment": "",
+                   "signature": reference_signature([(t, v) for t, _lt, v in triples]),
+                   "triples": triples, "attachment_paths": []}
+            rows.append(row)
+            # Attachments found at the path written in the file, without repeating paths
             if self.refs_dialog:
                 for v in attach_values:
-                    p = self.refs_dialog._resolve_attachment_path(v, ris_dir)
-                    if p and p not in attach_paths:
-                        attach_paths.append(p)
-                    elif p is None:
-                        unresolved += 1
-            attach_label = ""
-            attach_dup = False
-            if attach_paths:
-                any_attachment = True
-                names = [Path(p.replace("\\", "/")).name for p in attach_paths]
-                # Label: first name, plus "(+N)" if more
-                attach_label = names[0] if len(names) == 1 else f"{names[0]} (+{len(names) - 1})"
-                for nm in names:
-                    low = nm.lower()
-                    if low in existing_names or low in seen_attach:
-                        attach_dup = True
-                    else:
-                        seen_attach.add(low)
-            rows.append({"label": self._entry_label(triples), "ref_duplicate": ref_dup,
-                         "attachment": attach_label, "attachment_duplicate": attach_dup})
-            candidates.append((triples, attach_paths))
+                    p = self.refs_dialog._resolve_attachment_path(v, attachments_dir)
+                    if p and p not in row["attachment_paths"]:
+                        row["attachment_paths"].append(p)
+                    elif p is None and not is_web_address(v):  # A web link is not a missing file
+                        pending.append((row, v))
 
-        if not rows:
-            self.parent_text_edit.append(_("No references found in: ") + filepath + "\n========")
-            return
+        # The rest by file name, never a file that another reference cites by its own path
+        not_found = []
+        if pending:
+            paths_by_name = self._files_by_name(attachments_dir)
+            claimed_paths = set(path_ for row in rows for path_ in row["attachment_paths"])
+            for row, value in pending:
+                found = self.refs_dialog._find_attachment_by_name(value, paths_by_name, claimed_paths)
+                if found is None:
+                    not_found.append(value)
+                    continue
+                row["attachment_paths"].append(found)
+                claimed_paths.add(found)
+        for row in rows:
+            row["attachment_paths"] = without_redundant_snapshots(row["attachment_paths"])
+            # Attachment column: the file types, each once ("PDF, EPUB")
+            extensions = []
+            for path_ in row["attachment_paths"]:
+                extension = Path(path_.replace("\\", "/")).suffix[1:].upper()
+                if extension not in extensions:
+                    extensions.append(extension)
+            row["attachment"] = ", ".join(extensions)
+        return rows, not_found
 
-        # Preview dialog with checkboxes.
-        from .manage_references_import import DialogImportReferences
-        dialog = DialogImportReferences(self.app, self.refs_dialog, rows,
-                                        allow_attachments=any_attachment, attachments_default=any_attachment)
-        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            dialog.deleteLater()
-            return
-        selected = sorted(dialog.selected_indices())
-        want_attachments = dialog.import_attachments()
-        dialog.deleteLater()  # One per import, not kept.
-        if not selected:
-            return
-        chosen = [candidates[i] for i in selected]
+    def _files_by_name(self, folder, max_depth=4):
+        """
+        Files under a folder that can be imported as attachments, grouped by name. The depth is
+        limited: the folder of the .ris may be a whole documents folder.
+        Args:
+            folder: String
+            max_depth: levels of subfolders looked into, Integer
+        Returns:
+            Dictionary of lowercase file name and the list of paths with that name
+        """
 
-        # Insert the chosen references, one commit.
-        new_entries = 0
-        pairs = []  # (risid, [attachment paths]).
-        for triples, attach_paths in chosen:
-            max_risid += 1
-            for tag, longtag, value in triples:
-                cur.execute("insert into ris (risid,tag,longtag,value) values (?,?,?,?)",
-                            [max_risid, tag, longtag, value])
-            pairs.append((max_risid, attach_paths))
-            new_entries += 1
-        self.app.conn.commit()
-        if new_entries > 0:
-            self._emit_project_table_changes(['ris'])
-        if self.refs_dialog:
-            self.refs_dialog.get_data()
-
-        # Link all attachments of each chosen reference if requested; repeated names become
-        # numbered copies.
-        linked = 0
-        failed = 0  # Attachments that could not be read.
-        if want_attachments and self.refs_dialog:
-            to_link = [(risid, paths) for risid, paths in pairs if paths]
-            total = sum(len(paths) for _risid, paths in to_link)
-            if total:
-                first_name = Path(to_link[0][1][0].replace("\\", "/")).name
-                progress = import_progress_dialog(self.refs_dialog, total, first_name)
-                done = 0
-                try:
-                    for risid, paths in to_link:
-                        for path_ in paths:
-                            QtWidgets.QApplication.processEvents()
-                            done += 1
-                            progress.setValue(done)
-                            progress.setLabelText(Path(path_.replace("\\", "/")).name)
-                            fid = self.refs_dialog._import_attachment_file(path_, progress,
-                                                                           notify=False)
-                            if fid is None:
-                                failed += 1
-                                continue
-                            # Silenced per attachment: one event after the batch
-                            self.refs_dialog.link_reference_to_files(risid, fid, notify=False)
-                            linked += 1
-                finally:
-                    # No autoClose: close it, in a finally so a failure midway does not leave the
-                    # bar stuck on screen.
-                    progress.close()
-                    progress.deleteLater()
-            if linked > 0 and getattr(self.app, "project_events", None) is not None:
-                # One event for the whole attachment batch, not one per file
-                self.app.project_events.emit_table_changes(['source', 'attribute'], source=None)
-            self.refs_dialog.get_data()
-
-        msg = _("Bibliography loaded from: ") + filepath + "\n"
-        msg += _("References imported: ") + str(new_entries)
-        if want_attachments:
-            msg += "\n" + _("Attachments linked: ") + str(linked)
-            # What did not make it is reported, instead of vanishing without a trace.
-            if failed:
-                msg += "\n" + _("Attachments not imported: ") + str(failed)
-        if unresolved:
-            msg += "\n" + _("Attachment files not found: ") + str(unresolved)
-        self.parent_text_edit.append(msg + "\n========")
+        paths_by_name = {}
+        base_depth = folder.rstrip("/\\").count(os.sep)
+        for root, dirs, names in os.walk(folder):
+            if root.count(os.sep) - base_depth >= max_depth:
+                dirs[:] = []
+            for name in names:
+                if name.lower().endswith(ATTACHMENT_EXTENSIONS):
+                    paths_by_name.setdefault(name.lower(), []).append(os.path.join(root, name))
+        return paths_by_name
 
     def project_signatures(self):
         """
@@ -618,24 +673,6 @@ class RisImport:
         if not sig:
             return False
         return sig in self.project_signatures()
-
-    def _entry_label(self, triples):
-        """
-        Readable label of a reference (author - title (year)) for the selection dialog.
-        """
-
-        tagvals = {}
-        for tag, _longtag, value in triples:
-            tagvals.setdefault(tag, value)
-        title = tagvals.get('TI') or tagvals.get('T1') or _("(untitled)")
-        authors = tagvals.get('AU') or tagvals.get('A1') or ""
-        year = tagvals.get('PY') or tagvals.get('Y1') or ""
-        label = title
-        if authors:
-            label = authors.split(';')[0].strip() + " - " + label
-        if year:
-            label += f" ({year})"
-        return label
 
     def nbib_to_ris(self, nbib_filepath):
         """ Create a temporary ris file from the PubMed nbib file.
