@@ -20,22 +20,32 @@ https://qualcoder.wordpress.com/
 https://qualcoder.org/
 """
 
+import base64
 from collections import Counter
 from copy import copy, deepcopy
+import html as html_module
+import json
 import logging
 from pathlib import Path
+import re
 import tempfile  # Create a temporary file
+import webbrowser
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import qtawesome as qta  # see: https://pictogrammers.com/library/mdi/
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtWidgets import QDialog
 from PyQt6.QtGui import QIcon
 import shutil
 
+from .chart_preview import image_figure, matplotlib_figure, preferred_size
 from .GUI.ui_dialog_charts import Ui_DialogCharts
-from .helpers import ExportDirectoryPathDialog, Message, select_file_to_open, select_file_to_save
+from .helpers import Message, select_file_to_open, select_file_to_save
 from .report_attributes import DialogSelectAttributeParameters
+from .report_relations import code_relation_type
+from .ribbon_bar import card_rules, RibbonBar
 from .simple_wordcloud import Wordcloud
 from . import stopwords
 
@@ -58,6 +68,17 @@ class ViewCharts(QDialog):
         self.attribute_case_ids_and_names = []  # Used for Case heatmaps based on attribute selection
 
         self.stopwords_filepath = None
+        self.current_fig = None  # Plotly figure shown in the preview, used by the export buttons
+        self.current_wordcloud_png = None  # Word cloud image shown in the preview
+        self.current_chart_name = "Chart"  # Suggested file name for the exports
+        self.current_data_csv = None  # Dataset of the coding history, offered in the browser view
+        self.current_data_kpis = []  # (label, value) summary cards for the browser view
+        self.preview_canvas = None
+        self._preview_counter = 0
+        self._refreshing = False
+        # Word cloud image and browser page, removed with the dialog or when QualCoder closes
+        self.temp_folder = tempfile.TemporaryDirectory(prefix="qualcoder_charts_", ignore_cleanup_errors=True)
+        self.destroyed.connect(self.temp_folder.cleanup)
         # Set up the user interface from Designer.
         self.ui = Ui_DialogCharts()
         self.ui.setupUi(self)
@@ -66,7 +87,21 @@ class ViewCharts(QDialog):
         font = f'font: {self.app.settings["fontsize"]}pt "{self.app.settings["font"]}";'
         self.setStyleSheet(font)
         self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowType.WindowContextHelpButtonHint)
+        # A text too long for its list shows in full as the tooltip
+        self.combobox_hints = {}
+        for combo in (self.ui.comboBox_chart_type, self.ui.comboBox_chart_data, self.ui.comboBox_relation,
+                      self.ui.comboBox_file, self.ui.comboBox_case, self.ui.comboBox_category,
+                      self.ui.comboBox_parent_code):
+            self.combobox_hints[combo.objectName()] = combo.toolTip()
+            combo.currentTextChanged.connect(lambda _text, c=combo: self._show_selection_as_tooltip(c))
+        self.attributes_hint = self.ui.pushButton_attributes.toolTip()
         self.ui.pushButton_attributes.pressed.connect(self.select_attributes)
+        self.ui.pushButton_attributes.setIcon(qta.icon('mdi6.variable'))
+        self.ui.label_coder.setPixmap(qta.icon('mdi6.account').pixmap(22, 22))
+        self.ui.label_select_file.setPixmap(qta.icon('mdi6.file-outline').pixmap(22, 22))
+        self.ui.label_select_case.setPixmap(qta.icon('mdi6.briefcase-outline').pixmap(22, 22))
+        self.ui.label_category.setPixmap(qta.icon('mdi6.file-tree').pixmap(22, 22))
+        self.ui.label_parent_code.setPixmap(qta.icon('mdi6.subdirectory-arrow-right').pixmap(22, 22))
         # Get coder names from all tables
         sql = "select owner from  code_image union select owner from code_text union select owner from code_av "
         sql += " union select owner from cases union select owner from journal union select owner from attribute "
@@ -82,9 +117,6 @@ class ViewCharts(QDialog):
         self.ui.comboBox_coders.addItems(coders)
         self.attributes = []  # For charts of attributes
         self._load_attributes()
-        self.fill_combobox_attributes()
-        self.ui.radioButton_file.clicked.connect(self.fill_combobox_attributes)
-        self.ui.radioButton_case.clicked.connect(self.fill_combobox_attributes)
 
         self.files = self.app.get_filenames()
         self.fill_files_combobox()
@@ -101,45 +133,58 @@ class ViewCharts(QDialog):
         self.fill_categories_combobox()
         self.ui.comboBox_category.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.ui.comboBox_category.customContextMenuRequested.connect(self.combobox_category_menu)
+        # Filter by a code that has sub-codes; category and parent code exclude each other
+        self.fill_parent_codes_combobox()
+        self.ui.comboBox_parent_code.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ui.comboBox_parent_code.customContextMenuRequested.connect(self.combobox_parent_code_menu)
+        self.ui.comboBox_category.currentIndexChanged.connect(self.clear_combobox_parent_code)
+        self.ui.comboBox_parent_code.currentIndexChanged.connect(self.clear_combobox_category)
 
-        self.ui.comboBox_pie_charts.currentIndexChanged.connect(self.show_pie_chart)
-        pie_combobox_list = ['', _('Code frequency'),
-                             _('Code by characters'),
-                             _('Code by image area'),
-                             _('Code by audio/video segments'),
-                             ]
-        self.ui.comboBox_pie_charts.addItems(pie_combobox_list)
-        self.ui.comboBox_sunburst_charts.currentIndexChanged.connect(self.show_hierarchy_chart)
-        sunburst_combobox_list = ['', _('Code frequency sunburst'),
-                                  _('Code frequency treemap'),
-                                  _('Code by characters sunburst'),
-                                  _('Code by characters treemap'),
-                                  _('Code by image area sunburst'),
-                                  _('Code by image area treemap'),
-                                  _('Code by A/V sunburst'),
-                                  _('Code by A/V treemap')
-                                  ]
-        self.ui.comboBox_sunburst_charts.addItems(sunburst_combobox_list)
-        self.ui.comboBox_bar_charts.currentIndexChanged.connect(self.show_bar_chart)
-        bar_combobox_list = ['', _('Code frequency'),
-                             _('Code by characters'),
-                             _('Code by image area'),
-                             _('Code by audio/video segments')
-                             ]
-        self.ui.comboBox_bar_charts.addItems(bar_combobox_list)
-        stacked_bar_combobox_list = ['', _('Files by codes'),
-                            _('Codes by files'),
-                            _('Cases by codes'),
-                            _("Codes by cases")
-                             ]
-        self.ui.comboBox_cumulative_bar.addItems(stacked_bar_combobox_list)
-        self.ui.comboBox_cumulative_bar.currentIndexChanged.connect(self.show_cumulative_bar_chart)
+        # Chart type and data. Canonical keys in userData, labels translatable
+        chart_types = [
+            ('', ''),
+            (_('Bar'), 'bar'),
+            (_('Pie'), 'pie'),
+            (_('Radar'), 'radar'),
+            (_('Sunburst'), 'sunburst'),
+            (_('Treemap'), 'treemap'),
+            (_('Icicle'), 'icicle'),
+            (_('Sankey'), 'sankey'),
+            (_('Stacked bar'), 'stacked'),
+            (_('Heatmap'), 'heatmap'),
+            (_('Matrix'), 'matrix'),
+            (_('Coding history'), 'timeline'),
+            (_('Word cloud'), 'wordcloud'),
+            (_('Attributes - bar (character)'), 'attr_char'),
+            (_('Attributes - histogram (numeric)'), 'attr_num'),
+        ]
+        for label, key in chart_types:
+            self.ui.comboBox_chart_type.addItem(label, key)
+        self.ui.comboBox_chart_type.currentIndexChanged.connect(self.chart_type_changed)
+        self.ui.comboBox_chart_data.currentIndexChanged.connect(self.chart_data_changed)
+        self.ui.comboBox_orientation.addItem(_('Horizontal'), 'h')
+        self.ui.comboBox_orientation.addItem(_('Vertical'), 'v')
+        self.ui.comboBox_orientation.currentIndexChanged.connect(self.mark_preview_stale)
+        # Same relation options, in the same order, as the Code relations report
+        for label, key in [(_('All'), 'EIOP'), (_('Overlap'), 'O'), (_('Inclusion'), 'I'),
+                           (_('Exact'), 'E'), (_('Proximity'), 'P'),
+                           (_('Overlap and Inclusion'), 'OI'),
+                           (_('Overlap, Inclusion and Exact'), 'OIE')]:
+            self.ui.comboBox_relation.addItem(label, key)
+        self.ui.comboBox_relation.currentIndexChanged.connect(self.chart_data_changed)
+        self.ui.lineEdit_proximity.setValidator(QtGui.QIntValidator(0, 100000))
+        self.ui.lineEdit_proximity.setText("200")
+        self.ui.lineEdit_proximity.textChanged.connect(self.mark_preview_stale)
+        self.ui.checkBox_grayscale.stateChanged.connect(self.mark_preview_stale)
+        self.ui.checkBox_hide_title.stateChanged.connect(self.mark_preview_stale)
+        self.ui.radioButton_file.clicked.connect(self.fill_chart_data_combobox)
+        self.ui.radioButton_case.clicked.connect(self.fill_chart_data_combobox)
 
         # QIntValidator does not use upper limits, it is based on number of digits entered. eg 99 possible
         self.ui.lineEdit_count_limiter.setValidator(QtGui.QIntValidator(0, 50))
         self.ui.lineEdit_count_limiter.setText("0")
 
-        self.ui.label_word_clouds.setToolTip(_("Word cloud made from coded text segments"))
+        self.ui.label_section_wordcloud.setToolTip(_("Word cloud from coded text, memos, annotations, or a code cloud"))
         wordcloud_backgrounds = ['Black', 'White']  # Do not translate!
         self.ui.comboBox_wordcloud_background.addItems(wordcloud_backgrounds)
         wordcloud_foregrounds = ["white", "grey", "black", 'yellow', 'green', "red", "cyan", "magenta", "deepskyblue",
@@ -165,23 +210,38 @@ class ViewCharts(QDialog):
         self.ui.lineEdit_width.setText("800")
         self.ui.lineEdit_width.setValidator(QtGui.QIntValidator(100, 2000))
         self.ui.lineEdit_height.setText("600")
-        self.ui.pushButton_wordcloud.setIcon(qta.icon('mdi6.play', options=[{'scale_factor': 2}]))
-        self.ui.pushButton_wordcloud.pressed.connect(self.show_word_cloud)
-
-        # Attributes comboboxes. Initial radio button checked is Files
-        self.ui.comboBox_char_attributes.currentIndexChanged.connect(self.character_attribute_charts)
-        self.ui.comboBox_num_attributes.currentIndexChanged.connect(self.numeric_attribute_charts)
-        # Heatmaps
-        # Canonical keys in userData, labels translatable
-        for key, label in [("", ""), ("File", _("File")), ("Case", _("Case"))]:
-            self.ui.comboBox_heatmap.addItem(label, key)
-        self.ui.comboBox_heatmap.currentIndexChanged.connect(self.make_heatmap)
+        self.ui.comboBox_wordcloud_shape.addItem(_('Rectangular'), 'rect')
+        self.ui.comboBox_wordcloud_shape.addItem(_('Circular'), 'circle')
+        self.ui.comboBox_wordcloud_shape.addItem(_('Triangular'), 'triangle')
         # Word cloud default stopwords based on default language
         index = self.ui.comboBox_stopwords.findText(self.app.settings['language'],
                                                    QtCore.Qt.MatchFlag.MatchEndsWith)
         if index == -1:
             index = 0
         self.ui.comboBox_stopwords.setCurrentIndex(index)
+
+        self.ui.pushButton_preview.setIcon(qta.icon('mdi6.play'))
+        self.ui.pushButton_preview.pressed.connect(self.refresh_preview)
+        self.ui.pushButton_export_png.setIcon(qta.icon('mdi6.image-outline'))
+        self.ui.pushButton_export_png.pressed.connect(self.export_png)
+        self.ui.pushButton_export_html.setIcon(qta.icon('mdi6.export'))
+        self.ui.pushButton_export_html.pressed.connect(self.export_html_file)
+        self.ui.pushButton_open_browser.setIcon(qta.icon('mdi6.open-in-new'))
+        self.ui.pushButton_open_browser.pressed.connect(self.open_in_browser)
+        self.set_export_buttons_enabled(False)
+        # A change of options does not redraw the chart, the Preview button does
+        for combo in (self.ui.comboBox_coders, self.ui.comboBox_file, self.ui.comboBox_case,
+                      self.ui.comboBox_category, self.ui.comboBox_parent_code,
+                      self.ui.comboBox_wordcloud_background, self.ui.comboBox_wordcloud_foreground,
+                      self.ui.comboBox_wordcloud_shape, self.ui.comboBox_ngrams, self.ui.comboBox_stopwords):
+            combo.currentIndexChanged.connect(self.mark_preview_stale)
+        for line_edit in (self.ui.lineEdit_filter, self.ui.lineEdit_count_limiter, self.ui.lineEdit_max_words,
+                          self.ui.lineEdit_width, self.ui.lineEdit_height):
+            line_edit.textChanged.connect(self.mark_preview_stale)
+        self.ui.checkBox_reverse_range.stateChanged.connect(self.mark_preview_stale)
+        self.ribbon = RibbonBar(self.ui.groupBox_ribbon)
+        self.ui.widget_wordcloud.setStyleSheet(card_rules(int(self.app.settings['fontsize'])))
+        self.chart_type_changed()
         if getattr(self.app, "project_events", None) is not None:
             self.app.project_events.project_data_changed.connect(self._on_project_data_changed)
 
@@ -205,22 +265,11 @@ class ViewCharts(QDialog):
             self.attributes.append(dict(zip(keys, row)))
 
     def _refresh_attribute_controls(self):
-        """Refresh cached attribute controls without re-rendering charts."""
+        """Refresh cached attribute definitions, and the Data list when it shows attributes."""
 
-        selected_char = self.ui.comboBox_char_attributes.currentText()
-        selected_num = self.ui.comboBox_num_attributes.currentText()
         self._load_attributes()
-        self.fill_combobox_attributes()
-        self.ui.comboBox_char_attributes.blockSignals(True)
-        self.ui.comboBox_num_attributes.blockSignals(True)
-        char_index = self.ui.comboBox_char_attributes.findText(selected_char)
-        if char_index >= 0:
-            self.ui.comboBox_char_attributes.setCurrentIndex(char_index)
-        num_index = self.ui.comboBox_num_attributes.findText(selected_num)
-        if num_index >= 0:
-            self.ui.comboBox_num_attributes.setCurrentIndex(num_index)
-        self.ui.comboBox_char_attributes.blockSignals(False)
-        self.ui.comboBox_num_attributes.blockSignals(False)
+        if self.current_chart_type_key() in ("attr_char", "attr_num"):
+            self.fill_chart_data_combobox()
 
     def _on_project_data_changed(self, tables, source):
         """Refresh chart attribute options when attribute metadata changes elsewhere."""
@@ -242,6 +291,8 @@ class ViewCharts(QDialog):
         if "cases" in changed_tables:
             self.cases = self.app.get_casenames()
             self._refill_combobox_keeping_selection(self.ui.comboBox_case, self.cases)
+        if "code_name" in changed_tables:
+            self._refill_combobox_keeping_selection(self.ui.comboBox_parent_code, self._codes_with_subcodes())
         if "code_cat" in changed_tables:
             categories = self.app.get_codes_categories()[1]
             self._refill_combobox_keeping_selection(self.ui.comboBox_category, categories)
@@ -256,6 +307,444 @@ class ViewCharts(QDialog):
         combobox.addItems([""] + [item['name'] for item in named_items])
         combobox.setCurrentIndex(max(combobox.findText(selected), 0))
         combobox.blockSignals(False)
+
+    def _show_selection_as_tooltip(self, combobox):
+        """ The tooltip of a list is its selected text, or its hint when nothing is selected. """
+
+        text = combobox.currentText()
+        combobox.setToolTip(text if text != "" else self.combobox_hints[combobox.objectName()])
+
+    def current_chart_type_key(self):
+        """ Stable key of the selected chart type, '' when none is selected. """
+
+        key = self.ui.comboBox_chart_type.currentData()
+        return key if key is not None else ""
+
+    def current_chart_data_key(self):
+        """ Stable key of the selected data option, '' when none is selected. """
+
+        key = self.ui.comboBox_chart_data.currentData()
+        return key if key is not None else ""
+
+    def chart_type_changed(self):
+        """ Fill the Data list for the selected chart type and show only the options that apply to it. """
+
+        chart = self.current_chart_type_key()
+        self.fill_chart_data_combobox()
+        self.ui.widget_wordcloud.setVisible(chart == "wordcloud")
+        for widget in (self.ui.label_chart_attributes, self.ui.radioButton_file, self.ui.radioButton_case):
+            widget.setVisible(chart in ("attr_char", "attr_num"))
+        cutoff_visible = chart in ("", "bar", "pie", "radar", "sunburst", "treemap", "icicle", "sankey", "matrix")
+        self.ui.label_filter.setVisible(cutoff_visible)
+        self.ui.lineEdit_filter.setVisible(cutoff_visible)
+        limiter_visible = chart in ("", "heatmap")
+        self.ui.label_upper_count.setVisible(limiter_visible)
+        self.ui.lineEdit_count_limiter.setVisible(limiter_visible)
+        orientation_visible = chart in ("bar", "stacked")
+        self.ui.label_orientation.setVisible(orientation_visible)
+        self.ui.comboBox_orientation.setVisible(orientation_visible)
+        self.update_relation_rows()
+        self.mark_preview_stale()
+
+    def chart_data_changed(self):
+        """ The Data or Relation selection changed: refresh the rows that only apply to
+        some combinations, and mark the preview as stale. """
+
+        self.update_relation_rows()
+        self.mark_preview_stale()
+
+    def update_relation_rows(self):
+        """ The Relation row only applies to the code relations matrix, and the proximity
+        gap only when the selected relation set includes Proximity. """
+
+        is_relations = (self.current_chart_type_key() == 'matrix'
+                        and self.current_chart_data_key() == 'mx_relations')
+        self.ui.label_relation.setVisible(is_relations)
+        self.ui.comboBox_relation.setVisible(is_relations)
+        proximity = is_relations and 'P' in self.selected_relation_types()
+        self.ui.label_proximity.setVisible(proximity)
+        self.ui.lineEdit_proximity.setVisible(proximity)
+
+    def selected_relation_types(self):
+        """ Set of relation characters selected in the Relation combobox. """
+
+        key = self.ui.comboBox_relation.currentData()
+        return set(key) if key else {'E', 'I', 'O', 'P'}
+
+    def fill_chart_data_combobox(self):
+        """ Fill the Data combobox with the options valid for the selected chart type.
+        Item userData holds a stable untranslated key, so dispatch is translation safe. """
+
+        chart = self.current_chart_type_key()
+        measures = [(_('Code frequency'), 'freq'),
+                    (_('Code by characters'), 'chars'),
+                    (_('Code by image area'), 'area'),
+                    (_('Code by audio/video segments'), 'av')]
+        options = []
+        if chart in ('bar', 'pie', 'sunburst', 'treemap', 'icicle'):
+            options = measures
+        elif chart == 'radar':
+            options = [(_('Code frequency'), 'freq')]
+        elif chart == 'sankey':
+            options = measures + [(_('Co-occurrence (text)'), 'cooccur'),
+                                  (_('Codes by case'), 'code_case'),
+                                  (_('Codes by document'), 'code_file')]
+        elif chart == 'matrix':
+            options = [(_('Codes by file'), 'mx_file'),
+                       (_('Codes by file (% of file)'), 'mx_file_pct'),
+                       (_('Codes by case'), 'mx_case'),
+                       (_('Codes by case (% of case)'), 'mx_case_pct'),
+                       (_('Code relations'), 'mx_relations')]
+        elif chart == 'timeline':
+            options = [(_('Codes created and applied'), 'events'),
+                       (_('Applications only'), 'applications'),
+                       (_('Creations only'), 'creations')]
+        elif chart == 'stacked':
+            options = [(_('Files by codes'), 'files_by_codes'),
+                       (_('Codes by files'), 'codes_by_files'),
+                       (_('Cases by codes'), 'cases_by_codes'),
+                       (_('Codes by cases'), 'codes_by_cases')]
+        elif chart == 'heatmap':
+            options = [(_('File'), 'File'), (_('Case'), 'Case'),
+                       (_('Code co-occurrence'), 'Cooccurrence')]
+        elif chart == 'wordcloud':
+            options = [(_('Coded text segments'), 'coded_text'),
+                       (_('Code memos'), 'code_memos'),
+                       (_('Coded segment memos'), 'coded_memos'),
+                       (_('All memos and annotations'), 'all_memos'),
+                       (_('Code cloud - codes sized by frequency'), 'code_cloud')]
+        elif chart in ('attr_char', 'attr_num'):
+            file_or_case = 'file' if self.ui.radioButton_file.isChecked() else 'case'
+            valuetype = 'character' if chart == 'attr_char' else 'numeric'
+            options = [(a['name'], a['name']) for a in self.attributes
+                       if a['caseOrFile'] == file_or_case and a['valuetype'] == valuetype]
+        previous_key = self.current_chart_data_key()
+        self.ui.comboBox_chart_data.blockSignals(True)
+        self.ui.comboBox_chart_data.clear()
+        for label, key in options:
+            self.ui.comboBox_chart_data.addItem(label, key)
+        index = self.ui.comboBox_chart_data.findData(previous_key)
+        if index >= 0:
+            self.ui.comboBox_chart_data.setCurrentIndex(index)
+        self.ui.comboBox_chart_data.blockSignals(False)
+        self._show_selection_as_tooltip(self.ui.comboBox_chart_data)
+
+    def bar_orientation(self):
+        """ 'h' or 'v' from the orientation combobox, defaults to horizontal. """
+
+        key = self.ui.comboBox_orientation.currentData()
+        return key if key in ('h', 'v') else 'h'
+
+    def mark_preview_stale(self):
+        """ An option changed since the chart was drawn: the Preview button shows it needs a refresh. """
+
+        if self.current_fig is not None or self.current_wordcloud_png is not None:
+            self.ui.pushButton_preview.setIcon(qta.icon('mdi6.refresh'))
+
+    def refresh_preview(self):
+        """ Build the selected chart with the current filters and draw it in the preview. """
+
+        if self._refreshing:
+            return
+        chart = self.current_chart_type_key()
+        data = self.current_chart_data_key()
+        if chart == "" or data == "":
+            self.show_preview_message(_("Select a chart type and data to preview."))
+            return
+        self._refreshing = True
+        self.setCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            self.current_data_csv = None
+            self.current_data_kpis = []
+            if chart == "wordcloud":
+                png_path = self.make_word_cloud_png()
+                if png_path is None:
+                    self.show_preview_message(_("No coded text found for the current selection."))
+                else:
+                    self.display_wordcloud(png_path)
+            else:
+                fig = self.build_current_figure(chart, data)
+                if fig is None:
+                    self.show_preview_message(_("No data to display for the current selection."))
+                else:
+                    if self.ui.checkBox_grayscale.isChecked():
+                        fig = self._grayscale_figure(fig)
+                    self.display_figure(self._apply_title_style(fig))
+        except Exception as err:
+            logger.exception("Chart preview error")
+            self.show_preview_message(_("Could not build the chart: ") + str(err))
+        finally:
+            self.unsetCursor()
+            self._refreshing = False
+            self.ui.pushButton_preview.setIcon(qta.icon('mdi6.play'))
+
+    def build_current_figure(self, chart, data):
+        """ Plotly figure for a chart type key and a data key. Word clouds are images, built apart.
+        Args:
+            chart : String chart type key
+            data : String data key, or attribute name for the attribute charts
+        Returns:
+            plotly Figure, None when there is no data """
+
+        self.get_selected_categories_and_codes()
+        self.current_chart_name = self._chart_export_name(chart, data)
+        if chart == "bar":
+            builders = {'freq': self.barchart_code_frequency,
+                        'chars': self.barchart_code_volume_by_characters,
+                        'area': self.barchart_code_volume_by_area,
+                        'av': self.barchart_code_volume_by_segments}
+            return builders[data]()
+        if chart == "pie":
+            builders = {'freq': self.piechart_code_frequency,
+                        'chars': self.piechart_code_volume_by_characters,
+                        'area': self.piechart_code_volume_by_area,
+                        'av': self.piechart_code_volume_by_segments}
+            return builders[data]()
+        if chart == "radar":
+            return self.radar_code_frequency()
+        if chart in ("sunburst", "treemap", "icicle", "sankey"):
+            if chart == "sankey" and data == "cooccur":
+                return self.sankey_cooccurrence()
+            if chart == "sankey" and data == "code_case":
+                return self.sankey_codes_by_cases()
+            if chart == "sankey" and data == "code_file":
+                return self.sankey_codes_by_files()
+            self.helper_for_matching_category_and_code_name()
+            builders = {'freq': self.hierarchy_code_frequency,
+                        'chars': self.hierarchy_code_volume_by_characters,
+                        'area': self.hierarchy_code_volume_by_area,
+                        'av': self.hierarchy_code_volume_by_segments}
+            return builders[data](chart)
+        if chart == "matrix":
+            if data == "mx_relations":
+                return self.matrix_code_relations()
+            grouper = "case" if data.startswith("mx_case") else "file"
+            return self.matrix_codes_by_grouper(grouper, percent=data.endswith("_pct"))
+        if chart == "timeline":
+            return self.timeline_coding_history(data)
+        if chart == "stacked":
+            builders = {'files_by_codes': self.stacked_barchart_files_by_codes,
+                        'codes_by_files': self.stacked_barchart_codes_by_files,
+                        'cases_by_codes': self.stacked_barchart_cases_by_codes,
+                        'codes_by_cases': self.stacked_barchart_codes_by_cases}
+            return builders[data]()
+        if chart == "heatmap":
+            return self.make_heatmap(data)
+        if chart == "attr_char":
+            return self.character_attribute_charts(data)
+        if chart == "attr_num":
+            return self.numeric_attribute_charts(data)
+        return None
+
+    @staticmethod
+    def _chart_export_name(chart, data):
+        """ Suggested file name of an exported chart, without extension, e.g. Pie_chart_code_count. """
+
+        measures = {'freq': "code_count", 'chars': "code_text_characters", 'area': "code_image_area",
+                    'av': "code_av_segments", 'cooccur': "code_cooccurrence", 'code_case': "codes_by_case",
+                    'code_file': "codes_by_file"}
+        if chart in ("bar", "pie", "radar", "sunburst", "treemap", "icicle", "sankey"):
+            return f"{chart.capitalize()}_chart_{measures[data]}"
+        if chart == "stacked":
+            return f"Stacked_bar_chart_{data}"
+        if chart == "heatmap":
+            return "Heatmap_code_cooccurrence" if data == "Cooccurrence" else f"Heatmap_codes_by_{data.lower()}"
+        if chart == "matrix":
+            names = {'mx_file': "codes_by_file", 'mx_file_pct': "codes_by_file_percent", 'mx_case': "codes_by_case",
+                     'mx_case_pct': "codes_by_case_percent", 'mx_relations': "code_relations"}
+            return f"Matrix_{names[data]}"
+        if chart == "timeline":
+            return f"Coding_history_{data}"
+        if chart == "attr_char":
+            return "Bar_chart_attribute"
+        if chart == "attr_num":
+            return "Histogram_attribute"
+        return "Chart"
+
+    def _apply_title_style(self, fig):
+        """ Smaller title above the chart, or no title when Hide title is ticked. """
+
+        if self.ui.checkBox_hide_title.isChecked():
+            fig.update_layout(title_text=None, margin=dict(t=20))
+            return fig
+        fig.update_layout(title=dict(font=dict(size=13), x=0.01, xanchor='left'), margin=dict(t=80))
+        return fig
+
+    # Room a category label needs so that labels do not collide
+    GRID_ROW_PX = 26
+    GRID_COL_PX = 42
+
+    def _size_grid_figure(self, fig, rows, cols):
+        """ A heatmap or matrix too large for the preview area takes the size it needs in the browser. """
+
+        needed_h = self.GRID_ROW_PX * rows + 260
+        needed_w = self.GRID_COL_PX * cols + 360
+        panel_w = max(self.ui.stackedWidget_preview.width(), 400)
+        panel_h = max(self.ui.stackedWidget_preview.height(), 300)
+        if needed_w > panel_w or needed_h > panel_h:
+            fig.update_layout(width=max(needed_w, panel_w), height=max(needed_h, panel_h))
+        fig.update_xaxes(automargin=True)
+        fig.update_yaxes(automargin=True)
+        return fig
+
+    def display_figure(self, fig):
+        """ Draw a plotly figure in the preview, as a static picture. """
+
+        needed_w, needed_h = preferred_size(fig)
+        width = max(self.ui.stackedWidget_preview.width() - 4, needed_w, 400)
+        height = max(self.ui.stackedWidget_preview.height() - 4, needed_h, 300)
+        figure = matplotlib_figure(fig, width / 100, height / 100)
+        self.current_fig = fig
+        self.current_wordcloud_png = None
+        self._show_preview_canvas(figure, needed_w, needed_h)
+
+    def display_wordcloud(self, png_path):
+        """ Show the word cloud image in the preview. """
+
+        figure = image_figure(png_path)
+        self.current_fig = None
+        self.current_wordcloud_png = png_path
+        self._show_preview_canvas(figure, 0, 0)
+
+    def _show_preview_canvas(self, figure, minimum_width, minimum_height):
+        """ Put a matplotlib figure in the preview area, in place of the previous one.
+        A minimum size larger than the area makes the area scroll. """
+
+        if self.preview_canvas is not None:
+            self.ui.verticalLayout_preview.removeWidget(self.preview_canvas)
+            self.preview_canvas.deleteLater()
+        self.preview_canvas = FigureCanvas(figure)
+        self.preview_canvas.setMinimumSize(minimum_width, minimum_height)
+        self.ui.verticalLayout_preview.addWidget(self.preview_canvas)
+        self.ui.stackedWidget_preview.setCurrentWidget(self.ui.page_preview_chart)
+        self.set_export_buttons_enabled(True)
+
+    def show_preview_message(self, message):
+        """ Show a short message in place of the chart. """
+
+        self.current_fig = None
+        self.current_wordcloud_png = None
+        self.ui.label_preview_message.setText(message)
+        self.ui.stackedWidget_preview.setCurrentWidget(self.ui.page_preview_message)
+        self.set_export_buttons_enabled(False)
+
+    def set_export_buttons_enabled(self, enabled):
+        """ Export and browser buttons only work with a rendered chart. """
+
+        self.ui.pushButton_export_png.setEnabled(enabled)
+        self.ui.pushButton_export_html.setEnabled(enabled)
+        self.ui.pushButton_open_browser.setEnabled(enabled)
+
+    def export_png(self):
+        """ Export the chart of the preview as a png image. """
+
+        if self.current_fig is None and self.current_wordcloud_png is None:
+            return
+        file_path = select_file_to_save(self.app, f"{self.current_chart_name}.png")
+        if not file_path:
+            return
+        try:
+            if self.current_wordcloud_png is not None:
+                shutil.copyfile(self.current_wordcloud_png, file_path)
+            else:
+                # Drawn again at a fixed size, so the image does not depend on the size of the window
+                needed_w, needed_h = preferred_size(self.current_fig)
+                figure = matplotlib_figure(self.current_fig, max(12.0, needed_w / 100), max(8.0, needed_h / 100))
+                figure.savefig(file_path, dpi=200)
+        except OSError as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return
+        Message(self.app, _("Chart exported"), file_path).exec()
+
+    def export_html_file(self):
+        """ Export the chart of the preview as an html file, interactive for plotly charts. """
+
+        if self.current_fig is None and self.current_wordcloud_png is None:
+            return
+        file_path = select_file_to_save(self.app, f"{self.current_chart_name}.html")
+        if not file_path:
+            return
+        try:
+            if self.current_wordcloud_png is not None:
+                encoded = base64.b64encode(Path(self.current_wordcloud_png).read_bytes()).decode('ascii')
+                html = ("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>"
+                        f"<img src=\"data:image/png;base64,{encoded}\"></body></html>")
+                Path(file_path).write_text(html, encoding='utf-8')
+            else:
+                self.current_fig.write_html(file_path)
+        except OSError as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return
+        Message(self.app, _("Chart exported"), file_path).exec()
+
+    def open_in_browser(self):
+        """ Open the chart of the preview in the default web browser, interactive for plotly charts. """
+
+        if self.current_wordcloud_png is not None:
+            webbrowser.open(Path(self.current_wordcloud_png).as_uri())
+            return
+        if self.current_fig is None:
+            return
+        if self.current_data_csv is None:
+            self.current_fig.show()
+            return
+        # Coding history: page with summary cards and a CSV download of the data
+        self._preview_counter += 1
+        browser_path = Path(self.temp_folder.name) / f"chart_browser_{self._preview_counter}.html"
+        browser_path.write_text(self._browser_html_with_data(self.current_fig, self.current_data_csv,
+                                                             self.current_data_kpis), encoding='utf-8')
+        webbrowser.open(browser_path.as_uri())
+
+    def _browser_html_with_data(self, fig, csv_text, kpis):
+        """ Full html page for the external browser: KPI cards, the interactive chart
+        and a button that downloads the underlying dataset as CSV, generated
+        client-side with a Blob. """
+
+        fig_html = fig.to_html(full_html=False, include_plotlyjs=True)
+        kpi_html = ""
+        for label, value in kpis:
+            kpi_html += ("<div class=\"kpi\"><div class=\"kpi-value\">" + str(value)
+                         + "</div><div class=\"kpi-label\">" + html_module.escape(str(label))
+                         + "</div></div>")
+        # \u003c escapes '<' so user data (e.g. '</script>' inside a memo) cannot
+        # break out of the script block
+        csv_js = json.dumps(csv_text).replace('<', '\\u003c')
+        button_label = html_module.escape(_('Download data (CSV)'))
+        page_title = html_module.escape(_('Coding history'))
+        html = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>{page_title} - QualCoder</title>
+<style>
+body {{ font-family: sans-serif; margin: 16px; }}
+.kpi-row {{ display: flex; gap: 12px; margin-bottom: 12px; }}
+.kpi {{ border: 1px solid #ccc; border-radius: 6px; padding: 10px 18px; text-align: center; }}
+.kpi-value {{ font-size: 1.6em; font-weight: bold; }}
+.kpi-label {{ color: #666; }}
+.toolbar {{ margin-bottom: 12px; }}
+button {{ padding: 6px 14px; }}
+</style>
+</head>
+<body>
+<div class="kpi-row">{kpi_html}</div>
+<div class="toolbar"><button onclick="downloadCsv()">{button_label}</button></div>
+{fig_html}
+<script>
+function downloadCsv() {{
+  const blob = new Blob([{csv_js}], {{type: 'text/csv;charset=utf-8;'}});
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = 'qualcoder_coding_history.csv';
+  link.click();
+  URL.revokeObjectURL(link.href);
+}}
+</script>
+</body>
+</html>"""
+        return html
 
     def fill_files_combobox(self, text=""):
         files_combobox_list = [""]
@@ -320,6 +809,55 @@ class ViewCharts(QDialog):
                 else:
                     view.setRowHidden(row, True)
 
+    def _codes_with_subcodes(self):
+        """ Codes that are the parent of other codes, sorted by name. """
+
+        codes = self.app.get_codes_categories()[0]
+        parent_cids = {code['supercid'] for code in codes if code.get('supercid') is not None}
+        return sorted((code for code in codes if code['cid'] in parent_cids), key=lambda code: code['name'].casefold())
+
+    def fill_parent_codes_combobox(self):
+        """ Fill the list of codes that have sub-codes. A selection restricts the chart to that code
+        and its sub-codes. """
+
+        self.ui.comboBox_parent_code.blockSignals(True)
+        self.ui.comboBox_parent_code.clear()
+        self.ui.comboBox_parent_code.addItems([""] + [code['name'] for code in self._codes_with_subcodes()])
+        self.ui.comboBox_parent_code.blockSignals(False)
+
+    def combobox_parent_code_menu(self, position):
+        """ Text filter context menu for the parent code combobox. """
+
+        menu = QtWidgets.QMenu(self)
+        action_filter = menu.addAction(_("Text filter"))
+        action = menu.exec(self.ui.comboBox_parent_code.mapToGlobal(position))
+        if action == action_filter:
+            text, ok = QtWidgets.QInputDialog.getText(self, _('Text filter'), _('Text:'))
+            if not ok:
+                return
+            items = [self.ui.comboBox_parent_code.itemText(i) for i in range(self.ui.comboBox_parent_code.count())]
+            view = self.ui.comboBox_parent_code.view()
+            for row, item in enumerate(items):
+                view.setRowHidden(row, text not in item)
+
+    def clear_combobox_parent_code(self):
+        """ Clear the parent code selection when a category is selected.
+        The two filters are mutually exclusive. """
+
+        self.ui.comboBox_parent_code.blockSignals(True)
+        self.ui.comboBox_parent_code.setCurrentIndex(0)
+        self.ui.comboBox_parent_code.blockSignals(False)
+        self._show_selection_as_tooltip(self.ui.comboBox_parent_code)
+
+    def clear_combobox_category(self):
+        """ Clear the category selection when a parent code is selected.
+        The two filters are mutually exclusive. """
+
+        self.ui.comboBox_category.blockSignals(True)
+        self.ui.comboBox_category.setCurrentIndex(0)
+        self.ui.comboBox_category.blockSignals(False)
+        self._show_selection_as_tooltip(self.ui.comboBox_category)
+
     def get_selected_stopwords_path(self):
         """ Determina de forma segura qué archivo de exclusión enviar a la Nube de Palabras.
         Determine which stopwords file to send to the Word Cloud. """
@@ -360,7 +898,6 @@ class ViewCharts(QDialog):
                 logger.error("Unable to create backup file: " + str(e))
         return fallback_file
 
-    # DATA FILTERS SECTION
     def select_attributes(self):
         """ Select files based on attribute selections using DialogSelectAttributeParameters.
         Attribute selection results are a list of:
@@ -392,7 +929,8 @@ class ViewCharts(QDialog):
         ui = DialogSelectAttributeParameters(self.app)
         ok = ui.exec()
         if not ok:
-            self.ui.pushButton_attributes.setToolTip("")
+            self._show_attributes_filter()
+            self.mark_preview_stale()
             return
         # Run a series of sql based on each selected attribute
         # Apply a set to the resulting ids to determine the final list of ids
@@ -402,9 +940,7 @@ class ViewCharts(QDialog):
         self.attributes_msg = ui.tooltip_msg.replace(_("Show files:"), "")
         if not self.attribute_file_ids:
             self.attributes_msg = ""
-            self.ui.pushButton_attributes.setIcon(QtGui.QIcon())
         else:
-            self.ui.pushButton_attributes.setIcon(qta.icon('mdi6.variable'))
             # Attributes replace any file or case selection
             for combobox in (self.ui.comboBox_file, self.ui.comboBox_case):
                 combobox.blockSignals(True)
@@ -416,7 +952,15 @@ class ViewCharts(QDialog):
             cur.execute("select distinct cases.caseid, cases.name from cases join case_text on "
                         f"case_text.caseid=cases.caseid where case_text.fid in ({file_ids}) order by cases.name")
             self.attribute_case_ids_and_names = cur.fetchall()
-        self.ui.pushButton_attributes.setToolTip(self.attributes_msg)
+        self._show_attributes_filter()
+        self.mark_preview_stale()
+
+    def _show_attributes_filter(self):
+        """ The Attributes button shows whether an attribute selection is in use, and which. """
+
+        active = self.attributes_msg != ""
+        self.ui.pushButton_attributes.setIcon(qta.icon('mdi6.variable-box' if active else 'mdi6.variable'))
+        self.ui.pushButton_attributes.setToolTip(self.attributes_msg if active else self.attributes_hint)
 
     def clear_combobox_files(self):
         """ Clear file selection if a case is selected.
@@ -425,11 +969,11 @@ class ViewCharts(QDialog):
         self.ui.comboBox_file.blockSignals(True)
         self.ui.comboBox_file.setCurrentIndex(0)
         self.ui.comboBox_file.blockSignals(False)
+        self._show_selection_as_tooltip(self.ui.comboBox_file)
         self.attribute_file_ids = []
         self.attribute_case_ids_and_names = []
         self.attributes_msg = ""
-        self.ui.pushButton_attributes.setToolTip("")
-        self.ui.pushButton_attributes.setIcon(QtGui.QIcon())
+        self._show_attributes_filter()
 
     def clear_combobox_cases(self):
         """ Clear case selection if a file is selected.
@@ -439,11 +983,11 @@ class ViewCharts(QDialog):
         self.ui.comboBox_case.blockSignals(True)
         self.ui.comboBox_case.setCurrentIndex(0)
         self.ui.comboBox_case.blockSignals(False)
+        self._show_selection_as_tooltip(self.ui.comboBox_case)
         self.attribute_file_ids = []
         self.attribute_case_ids_and_names = []
         self.attributes_msg = ""
-        self.ui.pushButton_attributes.setToolTip("")
-        self.ui.pushButton_attributes.setIcon(QtGui.QIcon())
+        self._show_attributes_filter()
         self.case_id = -1
 
     def set_stopwords_filepath(self):
@@ -460,6 +1004,7 @@ class ViewCharts(QDialog):
         self.stopwords_filepath = stopwords_filepath
         self.ui.pushButton_stopwords.setToolTip(stopwords_filepath)
         self.ui.pushButton_stopwords.setIcon(qta.icon('mdi6.file-check-outline', options=[{'scale_factor': 1.3}]))
+        self.mark_preview_stale()
 
     def get_file_ids(self):
         """ Get file ids based on file selection or case selection.
@@ -501,6 +1046,18 @@ class ViewCharts(QDialog):
             return _("Case: ") + case_name + " ", " in (-1)"
         return _("Case: ") + case_name + " ", f" in ({file_ids[1:]})"
 
+    def _inside_case_text_sql(self, alias="code_text"):
+        """ Sql condition that keeps the text codings inside the text assigned to the selected case.
+        Empty when no case is selected. Call after get_file_ids.
+        Args:
+            alias : String name or alias of the code_text table in the query """
+
+        if self.case_id <= 0:
+            return ""
+        return (f" and exists (select 1 from case_text where case_text.caseid={int(self.case_id)} "
+                f"and case_text.fid={alias}.fid and {alias}.pos0 >= case_text.pos0 "
+                f"and {alias}.pos1 <= case_text.pos1)")
+
     def get_selected_categories_and_codes(self):
         """ The base state contains all categories and codes.
         A selected category, via combo box selection, restricts the categories and codes.
@@ -517,6 +1074,7 @@ class ViewCharts(QDialog):
 
         node = self.ui.comboBox_category.currentText()
         if node == "":
+            self.apply_parent_code_filter()
             return
         for category in self.categories:
             if category['name'] == node:
@@ -562,7 +1120,33 @@ class ViewCharts(QDialog):
                     changed = True
         self.codes = selected_codes
 
-    # CODING CHARTS SECTION
+    def apply_parent_code_filter(self):
+        """ Restrict codes to the selected parent code and its descendant sub-codes.
+        Categories are emptied so the parent code becomes the root of hierarchy charts. """
+
+        parent_code_name = self.ui.comboBox_parent_code.currentText()
+        if parent_code_name == "":
+            return
+        root = None
+        for code in self.codes:
+            if code['name'] == parent_code_name:
+                root = code
+                break
+        if root is None:
+            return
+        subtree = [root]
+        selected_cids = {root['cid']}
+        changed = True
+        while changed:
+            changed = False
+            for code in self.codes:
+                if code['cid'] not in selected_cids and code.get('supercid') in selected_cids:
+                    subtree.append(code)
+                    selected_cids.add(code['cid'])
+                    changed = True
+        self.codes = subtree
+        self.categories = []
+
     def owner_and_subtitle_helper(self):
         """ Create subtitle with owner, selected files, cases, attributes
          return:
@@ -579,12 +1163,14 @@ class ViewCharts(QDialog):
             subtitle += _("Coder: ") + owner + " "
         if self.ui.comboBox_category.currentText() != "":
             subtitle += _("Category: ") + self.ui.comboBox_category.currentText() + " "
+        if self.ui.comboBox_parent_code.currentText() != "":
+            subtitle += _("Code: ") + self.ui.comboBox_parent_code.currentText() + " "
         if self.ui.comboBox_file.currentText() != "":
             subtitle += _("File: ") + self.ui.comboBox_file.currentText() + " "
         if self.ui.comboBox_case.currentText() != "":
             subtitle += _("Case: ") + self.ui.comboBox_case.currentText()
-        if self.ui.pushButton_attributes.toolTip() != "":
-            subtitle += " " + _("Attributes: ") + self.ui.pushButton_attributes.toolTip()
+        if self.attributes_msg != "":
+            subtitle += " " + _("Attributes: ") + self.attributes_msg
         return owner, subtitle
 
     def _get_filter_cutoff_text(self):
@@ -597,43 +1183,33 @@ class ViewCharts(QDialog):
             return ""
         return cutoff_text
 
-    def helper_export_html(self, fig, chart_name):
-        """ Export chart as html. Used for all created charts.
-        Args:
-            fig : plotly figure
-            chart_name : String of chart type for the suggested file name, e.g. Pie_chart_code_count """
+    def _count_cutoff(self):
+        """ Whole number in the count cut off box, 0 when it is empty. """
 
-        if self.ui.checkBox_export_html.isChecked():
-            export_path = ExportDirectoryPathDialog(self.app, f"{chart_name}.html")
-            filepath = export_path.filepath
-            if filepath is None:
-                return
-            fig.write_html(filepath)
+        cutoff = self._get_filter_cutoff_text()
+        return int(cutoff) if cutoff != "" else 0
 
-    def show_word_cloud(self):
-        """ Show word cloud.
-         Can be by file and/or by category. """
+    def make_word_cloud_png(self):
+        """ Word cloud image for the preview, from the source chosen in the Data list: coded text segments,
+        code memos, coded segment memos, all memos and annotations, or the code names sized by frequency.
+        Returns:
+            String filepath of a temporary png, None when there is no text """
 
-        owner, subtitle = self.owner_and_subtitle_helper()
+        data_key = self.current_chart_data_key()
         self.get_selected_categories_and_codes()
-        cur = self.app.conn.cursor()
-        values = []
-        case_file_name, file_ids = self.get_file_ids()
-        if case_file_name != "":
-            subtitle += case_file_name
-        for c in self.codes:
-            sql = "select seltext from code_text where cid=? and owner like ?"
-            if file_ids != "":
-                sql = "select seltext from code_text where cid=? and owner like ? and fid" + file_ids
-            cur.execute(sql, [c['cid'], owner])
-            # fetchall: include every coded segment, not only the first one per code
-            res_text = cur.fetchall()
-            for row in res_text:
-                if row[0]:
-                    values.append(row[0])
+        frequencies = None
+        color_map = None
+        text = ""
+        if data_key == "code_cloud":
+            frequencies, color_map = self._code_frequencies_for_cloud()
+            if not frequencies:
+                return None
+        else:
+            text = self._gather_wordcloud_text(data_key)
+            if text.strip() == "":
+                return None
 
         # Create image
-        text = " ".join(values)
         background = self.ui.comboBox_wordcloud_background.currentText()
         foreground = self.ui.comboBox_wordcloud_foreground.currentText()
         try:
@@ -654,30 +1230,129 @@ class ViewCharts(QDialog):
         reverse_colors = self.ui.checkBox_reverse_range.isChecked()
         ngrams = int(self.ui.comboBox_ngrams.currentText())
         stopwords_path = str(self.get_selected_stopwords_path())  # Must be string object for wordcloud
+        mask = self._wordcloud_mask(self.ui.comboBox_wordcloud_shape.currentData(), width, height)
+        self._preview_counter += 1
+        filepath = str(Path(self.temp_folder.name) / f"wordcloud_{self._preview_counter}.png")
+        Wordcloud(self.app, text, width=width, height=height, max_words=max_words, background_color=background,
+                  text_color=foreground, reverse_colors=reverse_colors, ngrams=ngrams,
+                  stopwords_filepath2=stopwords_path, save_filepath=filepath, open_in_browser=False,
+                  mask=mask, frequencies=frequencies, color_map=color_map)
+        if not Path(filepath).exists():
+            return None
+        if self.ui.checkBox_grayscale.isChecked():
+            from PIL import Image
+            Image.open(filepath).convert('L').save(filepath)
+        self.current_chart_name = "QualCoder_Wordcloud"
+        return filepath
 
-        # Ventana de confirmación de guardado. Save confirmation window. 
-        try:
-            # For wordcloud filepaths must be String
-            tmp_path = Path(self.app.confighome) / "wordcloud.png"
-            Wordcloud(self.app, text, width=width, height=height, max_words=max_words, background_color=background,
-                      text_color=foreground, reverse_colors=reverse_colors, ngrams=ngrams,
-                      stopwords_filepath2=stopwords_path, save_filepath=str(tmp_path))
-        except Exception as e:
-            logger.error(f"Error generating Wordcloud: {str(e)}")
-            Message(self.app, _("Error"), _("Error loading stopwords or generating wordcloud: ") + str(e)).exec()
-            return
+    def _gather_wordcloud_text(self, data_key):
+        """ Text for the word cloud, by data source.
+        Args:
+            data_key : String
+                'coded_text' - coded text segments (all segments per code, filtered)
+                'code_memos' - memos of the selected codes and their categories
+                'coded_memos' - memos attached to coded segments (text, image, A/V)
+                'all_memos' - code, category, file, case and coded segment memos,
+                              plus annotations and journal entries
+        """
 
-        # Export the wordcloud
-        file_path = select_file_to_save(self.app, "QualCoder_Wordcloud.png")
-        if not file_path:
-            return
-        try:
-            # Copy, the image viewer opened by Wordcloud still shows tmp_path
-            shutil.copyfile(tmp_path, file_path)
-            Message(self.app, _("Image saved"), _("Wordcloud saved successfully to:\n") + str(file_path)).exec()
-        except Exception as err:
-            logger.error(err)
-            Message(self.app, _("Error"), str(err), "warning").exec()
+        owner, subtitle = self.owner_and_subtitle_helper()
+        case_file_name, file_ids = self.get_file_ids()
+        cur = self.app.conn.cursor()
+        allowed_cids = {c['cid'] for c in self.codes}
+        values = []
+        if data_key in ("coded_text",):
+            for c in self.codes:
+                sql = "select seltext from code_text where cid=? and owner like ?"
+                if file_ids != "":
+                    sql += " and fid" + file_ids
+                cur.execute(sql, [c['cid'], owner])
+                for row in cur.fetchall():  # all segments; fetchone only took the first one
+                    if row[0]:
+                        values.append(row[0])
+        if data_key in ("code_memos", "all_memos"):
+            for c in self.codes:
+                if c.get('memo'):
+                    values.append(c['memo'])
+            for category in self.categories:
+                if category.get('memo'):
+                    values.append(category['memo'])
+        if data_key in ("coded_memos", "all_memos"):
+            for table, fid_col in (("code_text", "fid"), ("code_image", "id"), ("code_av", "id")):
+                sql = f"select cid, memo from {table} where memo is not null and memo != '' and owner like ?"
+                if file_ids != "":
+                    sql += f" and {fid_col}" + file_ids
+                cur.execute(sql, [owner])
+                for cid, memo in cur.fetchall():
+                    if cid in allowed_cids:
+                        values.append(memo)
+        if data_key == "all_memos":
+            sql = "select memo from source where memo is not null and memo != ''"
+            if file_ids != "":
+                sql += " and id" + file_ids
+            cur.execute(sql)
+            values += [row[0] for row in cur.fetchall()]
+            cur.execute("select memo from cases where memo is not null and memo != ''")
+            values += [row[0] for row in cur.fetchall()]
+            sql = "select memo from annotation where memo is not null and memo != '' and owner like ?"
+            if file_ids != "":
+                sql += " and fid" + file_ids
+            cur.execute(sql, [owner])
+            values += [row[0] for row in cur.fetchall()]
+            cur.execute("select jentry from journal where jentry is not null and jentry != '' and owner like ?",
+                        [owner])
+            values += [row[0] for row in cur.fetchall()]
+        return " ".join(values)
+
+    def _code_frequencies_for_cloud(self):
+        """ Code cloud: {code name: coding count} across the three coding tables, and
+        {code name: code colour} so each code keeps its own colour. """
+
+        owner, subtitle = self.owner_and_subtitle_helper()
+        case_file_name, file_ids = self.get_file_ids()
+        cur = self.app.conn.cursor()
+        counts = {}
+        for table, fid_col in (("code_text", "fid"), ("code_image", "id"), ("code_av", "id")):
+            sql = f"select cid, count(*) from {table} where owner like ?"
+            if file_ids != "":
+                sql += f" and {fid_col}" + file_ids
+            if table == "code_text":
+                sql += self._inside_case_text_sql()
+            sql += " group by cid"
+            cur.execute(sql, [owner])
+            for cid, count in cur.fetchall():
+                counts[cid] = counts.get(cid, 0) + count
+        frequencies = {}
+        color_map = {}
+        for c in self.codes:
+            count = counts.get(c['cid'], 0)
+            if count > 0:
+                frequencies[c['name']] = count
+                color_map[c['name']] = c.get('color') or '#888888'
+        return frequencies, color_map
+
+    @staticmethod
+    def _wordcloud_mask(shape_key, width, height):
+        """ Cloud shape mask for the wordcloud library: a 2D uint8 array where 255 is
+        masked out and 0 is free to draw on. None keeps the rectangular default.
+        Args:
+            shape_key : String 'rect', 'circle' or 'triangle'
+        """
+
+        if shape_key in (None, "", "rect"):
+            return None
+        import numpy as np  # wordcloud already depends on numpy and PIL
+        from PIL import Image, ImageDraw
+        img = Image.new('L', (width, height), 255)
+        draw = ImageDraw.Draw(img)
+        if shape_key == "circle":
+            diameter = min(width, height)
+            x0 = (width - diameter) // 2
+            y0 = (height - diameter) // 2
+            draw.ellipse([x0, y0, x0 + diameter - 1, y0 + diameter - 1], fill=0)
+        elif shape_key == "triangle":
+            draw.polygon([(width // 2, 0), (0, height - 1), (width - 1, height - 1)], fill=0)
+        return np.array(img)
 
     def codes_of_category_helper(self, category_name):
         """ Get child categories and codes of this category node.
@@ -730,24 +1405,6 @@ class ViewCharts(QDialog):
         for c in codes:
             child_names.append(c['name'])
         return child_names
-
-    def show_cumulative_bar_chart(self):
-        """ Cumulative bar chart of codes by files/cases or
-         conversely, files/cases by codes. """
-
-        chart_type_index = self.ui.comboBox_cumulative_bar.currentIndex()
-        if chart_type_index < 1:
-            return
-        self.get_selected_categories_and_codes()
-        if chart_type_index == 1:
-            self.stacked_barchart_files_by_codes()
-        if chart_type_index == 2:
-            self.stacked_barchart_codes_by_files()
-        if chart_type_index == 3:
-            self.stacked_barchart_cases_by_codes()
-        if chart_type_index == 4:
-            self.stacked_barchart_codes_by_cases()
-        self.ui.comboBox_cumulative_bar.setCurrentIndex(0)
 
     def stacked_barchart_codes_by_cases(self):
         """ Frequency of codes in each case (file collection), cumulative, for each case row.
@@ -821,15 +1478,20 @@ class ViewCharts(QDialog):
             _('Counts'): counts
         }
         df = pd.DataFrame(data)
+        if df.empty:
+            return None
+        x_col, y_col = _("Counts"), _("Cases")
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            x_col, y_col = y_col, x_col
         fig = px.bar(df,
-                     x=_("Counts"),
-                     y=_("Cases"),
+                     x=x_col,
+                     y=y_col,
                      color=_("Codes"),
-                     orientation='h',
+                     color_discrete_map=self._code_colours(),  # code colours
+                     orientation=self.bar_orientation(),
                      title=title
                      )
-        fig.show()
-        self.helper_export_html(fig, "Stacked_bar_chart_codes_by_cases")
+        return fig
 
     def stacked_barchart_cases_by_codes(self):
         """ Frequency of codes in each case (file collection), cumulative across codes, for each code row.
@@ -903,15 +1565,23 @@ class ViewCharts(QDialog):
             _('Counts'): counts
         }
         df = pd.DataFrame(data)
+        if df.empty:
+            return None
+        x_col, y_col = _("Counts"), _("Codes")
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            x_col, y_col = y_col, x_col
         fig = px.bar(df,
-                     x=_("Counts"),
-                     y=_("Codes"),
+                     x=x_col,
+                     y=y_col,
                      color=_("Cases"),
-                     orientation='h',
+                     orientation=self.bar_orientation(),
                      title=title
                      )
-        fig.show()
-        self.helper_export_html(fig, "Stacked_bar_chart_cases_by_codes")
+        # Codes are on the axis here, the segments carry files or cases: the code
+        # colour goes on the tick labels as a swatch
+        axis = 'x' if self.bar_orientation() == 'v' else 'y'
+        self._code_colours_on_axis(fig, list(dict.fromkeys(df[_("Codes")])), axis)
+        return fig
 
     def stacked_barchart_files_by_codes(self):
         """ Frequency of codes in each file, cumulative across codes, for each code row.
@@ -977,15 +1647,23 @@ class ViewCharts(QDialog):
             _('Counts'): counts
         }
         df = pd.DataFrame(data)
+        if df.empty:
+            return None
+        x_col, y_col = _("Counts"), _("Codes")
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            x_col, y_col = y_col, x_col
         fig = px.bar(df,
-                     x=_("Counts"),
-                     y=_("Codes"),
+                     x=x_col,
+                     y=y_col,
                      color=_("Files"),
-                     orientation='h',
+                     orientation=self.bar_orientation(),
                      title=title
                      )
-        fig.show()
-        self.helper_export_html(fig, "Stacked_bar_chart_files_by_codes")
+        # Codes are on the axis here, the segments carry files or cases: the code
+        # colour goes on the tick labels as a swatch
+        axis = 'x' if self.bar_orientation() == 'v' else 'y'
+        self._code_colours_on_axis(fig, list(dict.fromkeys(df[_("Codes")])), axis)
+        return fig
 
     def stacked_barchart_codes_by_files(self):
         """ Frequency of codes in each file, cumulative across files, for each code row.
@@ -1051,34 +1729,20 @@ class ViewCharts(QDialog):
             _('Counts'): counts
         }
         df = pd.DataFrame(data)
+        if df.empty:
+            return None
+        x_col, y_col = _("Counts"), _("Files")
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            x_col, y_col = y_col, x_col
         fig = px.bar(df,
-                     x=_("Counts"),
-                     y=_("Files"),
+                     x=x_col,
+                     y=y_col,
                      color=_("Codes"),
-                     orientation='h',
+                     color_discrete_map=self._code_colours(),  # code colours
+                     orientation=self.bar_orientation(),
                      title=title
                      )
-        fig.show()
-        self.helper_export_html(fig, "Stacked_bar_chart_codes_by_files")
-
-    def show_bar_chart(self):
-        """ https://www.tutorialspoint.com/plotly/plotly_bar_and_pie_chart.htm
-        Index numbering matches order of options, set up in init. Need this to avoid translation issues.
-        """
-
-        chart_type_index = self.ui.comboBox_bar_charts.currentIndex()
-        if chart_type_index < 1:
-            return
-        self.get_selected_categories_and_codes()
-        if chart_type_index == 1:  # Code frequency
-            self.barchart_code_frequency()
-        if chart_type_index == 2:  # Code by characters
-            self.barchart_code_volume_by_characters()
-        if chart_type_index == 3:  # Code by image area
-            self.barchart_code_volume_by_area()
-        if chart_type_index == 4:  # Code by audio/video segments
-            self.barchart_code_volume_by_segments()
-        self.ui.comboBox_bar_charts.setCurrentIndex(0)
+        return fig
 
     def barchart_code_frequency(self):
         """ Count of codes across text, images and A/V.
@@ -1131,9 +1795,14 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Count'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        fig = px.bar(df[mask], y='Code names', x='Count', orientation='h', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Bar_chart_code_count")
+        if df[mask].empty:
+            return None
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            fig = px.bar(df[mask], x='Code names', y='Count', title=title + subtitle)
+        else:
+            fig = px.bar(df[mask], y='Code names', x='Count', orientation='h', title=title + subtitle)
+        self._colour_bar_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
     def barchart_code_volume_by_characters(self):
         """ Count of codes in files text by character volume. """
@@ -1172,9 +1841,14 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Total characters'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        fig = px.bar(df[mask], x='Total characters', y='Code names', orientation='h', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Bar_chart_code_text_characters")
+        if df[mask].empty:
+            return None
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            fig = px.bar(df[mask], x='Code names', y='Total characters', title=title + subtitle)
+        else:
+            fig = px.bar(df[mask], y='Code names', x='Total characters', orientation='h', title=title + subtitle)
+        self._colour_bar_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
     def barchart_code_volume_by_area(self):
         """ Codes by image area volume. """
@@ -1201,9 +1875,14 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Pixels'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        fig = px.bar(df[mask], x='Pixels', y='Code names', orientation='h', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Bar_chart_code_image_area")
+        if df[mask].empty:
+            return None
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            fig = px.bar(df[mask], x='Code names', y='Pixels', title=title + subtitle)
+        else:
+            fig = px.bar(df[mask], y='Code names', x='Pixels', orientation='h', title=title + subtitle)
+        self._colour_bar_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
     def barchart_code_volume_by_segments(self):
         """ Codes by audio/video segment volume. """
@@ -1230,28 +1909,14 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Total millisecs'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        fig = px.bar(df[mask], x='Total millisecs', y='Code names', orientation='h', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Bar_chart_code_av_segments")
-
-    def show_pie_chart(self):
-        """ Various pie chart options.
-        Index numbering matches order of options, set up in init
-        """
-
-        chart_type_index = self.ui.comboBox_pie_charts.currentIndex()
-        if chart_type_index < 1:
-            return
-        self.get_selected_categories_and_codes()
-        if chart_type_index == 1:  # Code frequency
-            self.piechart_code_frequency()
-        if chart_type_index == 2:  # Code by characters
-            self.piechart_code_volume_by_characters()
-        if chart_type_index == 3:  # Code by image area
-            self.piechart_code_volume_by_area()
-        if chart_type_index == 4:  # Code by audio/video segments
-            self.piechart_code_volume_by_segments()
-        self.ui.comboBox_pie_charts.setCurrentIndex(0)
+        if df[mask].empty:
+            return None
+        if self.bar_orientation() == 'v':  # orientation from the combobox
+            fig = px.bar(df[mask], x='Code names', y='Total millisecs', title=title + subtitle)
+        else:
+            fig = px.bar(df[mask], y='Code names', x='Total millisecs', orientation='h', title=title + subtitle)
+        self._colour_bar_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
     def piechart_code_frequency(self):
         """ Count of codes across text, images and A/V.
@@ -1300,9 +1965,11 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Count'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
+        if df[mask].empty:
+            return None
         fig = px.pie(df[mask], values='Count', names='Code names', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Pie_chart_code_count")
+        self._colour_pie_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
     def piechart_code_volume_by_characters(self):
         """ Count of codes in files text by character volume. """
@@ -1341,9 +2008,11 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Total characters'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
+        if df[mask].empty:
+            return None
         fig = px.pie(df[mask], values='Total characters', names='Code names', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Pie_chart_code_text_characters")
+        self._colour_pie_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
     def piechart_code_volume_by_area(self):
         """ Codes by image area volume. """
@@ -1370,9 +2039,11 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Total pixels'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
+        if df[mask].empty:
+            return None
         fig = px.pie(df[mask], values='Total pixels', names='Code names', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Pie_chart_code_image_area")
+        self._colour_pie_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
     def piechart_code_volume_by_segments(self):
         """ Codes by audio/video segment volume. """
@@ -1399,38 +2070,32 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['Total millisecs'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
+        if df[mask].empty:
+            return None
         fig = px.pie(df[mask], values='Total millisecs', names='Code names', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Pie_chart_code_av_segments")
+        self._colour_pie_traces(fig, list(df[mask]['Code names']))  # code colours
+        return fig
 
-    def show_hierarchy_chart(self):
-        """ Disp;lay treemaps and sunburst charts.
-        https://plotly.com/python/sunburst-charts/
-        Index numbering matches order of options, set up in init
-        """
+    def radar_code_frequency(self):
+        """ Radar (polar) chart of code frequencies, respecting all filters and the
+        count cut off. The polygon is closed by repeating the first code. """
 
-        chart_type_index = self.ui.comboBox_sunburst_charts.currentIndex()
-        if chart_type_index < 1:
-            return
-        self.get_selected_categories_and_codes()
-        self.helper_for_matching_category_and_code_name()
-        if chart_type_index == 1:  # Code frequency sunburst
-            self.hierarchy_code_frequency("sunburst")
-        if chart_type_index == 2:  # Code frequency treemap
-            self.hierarchy_code_frequency("treemap")
-        if chart_type_index == 3:  # Code by characters sunburst
-            self.hierarchy_code_volume_by_characters("sunburst")
-        if chart_type_index == 4:  # Code by characters treemap
-            self.hierarchy_code_volume_by_characters("treemap")
-        if chart_type_index == 5:  # Code by image area sunburst
-            self.hierarchy_code_volume_by_area("sunburst")
-        if chart_type_index == 6:  # Code by image area treemap
-            self.hierarchy_code_volume_by_area("treemap")
-        if chart_type_index == 7:  # Code by A/V sunburst
-            self.hierarchy_code_volume_by_segments("sunburst")
-        if chart_type_index == 8:  # Code by A/V treemap
-            self.hierarchy_code_volume_by_segments("treemap")
-        self.ui.comboBox_sunburst_charts.setCurrentIndex(0)
+        owner, subtitle = self.owner_and_subtitle_helper()
+        frequencies, color_map = self._code_frequencies_for_cloud()
+        cutoff = max(self._count_cutoff(), 1)
+        names = [name for name, value in frequencies.items() if value >= cutoff]
+        if not names:
+            return None
+        values = [frequencies[name] for name in names]
+        title = _('Radar - code frequency') + subtitle
+        fig = go.Figure(go.Scatterpolar(
+            r=values + values[:1], theta=names + names[:1], fill='toself', name=_('Count'),
+            mode='lines+markers', line=dict(color='#7f8fa6'), fillcolor='rgba(127,143,166,0.25)',
+            marker=dict(size=10, color=self._colours_for(names + names[:1]),  # code colours
+                        line=dict(width=1, color='#5a5a5a'))))
+        fig.update_layout(title=title,
+                          polar=dict(radialaxis=dict(visible=True, rangemode='tozero')))
+        return fig
 
     def helper_for_matching_category_and_code_name(self):
         """ This is for qdpx imported projects.
@@ -1456,6 +2121,53 @@ class ViewCharts(QDialog):
             return '#000000'
         luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
         return '#000000' if luminance > 0.5 else '#FFFFFF'
+
+    def _code_colours(self):
+        """ {code name: colour}. Grey when a code has no colour assigned. """
+
+        return {c['name']: (c.get('color') or '#BFBFBF') for c in self.codes}
+
+    def _colours_for(self, names):
+        """ Code colours in the order of the given names. """
+
+        colours = self._code_colours()
+        return [colours.get(name, '#BFBFBF') for name in names]
+
+    def _colour_bar_traces(self, fig, names):
+        """ Each bar in its own code colour, with a thin outline: QualCoder code colours
+        are pale by design (they sit behind black text when coding) and would otherwise
+        wash out against a white background. """
+
+        fig.update_traces(marker=dict(color=self._colours_for(names),
+                                      line=dict(width=0.7, color='#5a5a5a')))
+        fig.update_layout(showlegend=False)
+        return fig
+
+    def _colour_pie_traces(self, fig, names):
+        """ Each slice in its own code colour, outlined for the same reason. """
+
+        fig.update_traces(marker=dict(colors=self._colours_for(names),
+                                      line=dict(width=0.7, color='#6a6a6a')))
+        return fig
+
+    def _code_colours_on_axis(self, fig, names, axis='y'):
+        """ Charts where the codes sit on an axis and the marks cannot carry the code
+        colour (heatmap cells hold a count scale, stacked segments hold files or cases).
+        Each tick gets a swatch in the code colour and the name stays in the theme colour:
+        a pale colour is unreadable as text, but perfectly readable as a square. """
+
+        ticktext = []
+        for name, colour in zip(names, self._colours_for(names)):
+            # The name is escaped: plotly renders a small html subset in tick labels and
+            # code names are user data, e.g. from an imported project.
+            ticktext.append("<span style='color:" + colour + "'>\u25a0</span> "
+                            + html_module.escape(str(name)))
+        ticks = dict(tickmode='array', tickvals=list(names), ticktext=ticktext)
+        if axis == 'y':
+            fig.update_yaxes(**ticks)
+        else:
+            fig.update_xaxes(**ticks)
+        return fig
 
     def _apply_code_colours(self, fig, colours_map):
         """ Colour each sunburst/treemap sector with its code colour (neutral grey for
@@ -1493,6 +2205,53 @@ class ViewCharts(QDialog):
                 parent_code = code_by_cid[sup]
                 parent_code['count'] += code_['count']
                 code_['parentname'] = parent_code['name']
+
+    def _render_hierarchy_figure(self, df, colors_map, chart, title):
+        """ Render the hierarchy dataframe (item, value, parent) as a sunburst,
+        treemap or sankey figure. Codes keep their own colours, categories are
+        neutral grey. """
+
+        if df.empty:
+            return None  # the preview shows a 'no data' message
+        if chart == "sunburst":
+            fig = px.sunburst(df, names='item', parents='parent', values='value', branchvalues='total',
+                              color='item', color_discrete_map=colors_map, title=title)
+            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable
+            return fig
+        if chart == "treemap":
+            fig = px.treemap(df, names='item', parents='parent', values='value', branchvalues='total',
+                             color='item', color_discrete_map=colors_map, title=title)
+            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable
+            return fig
+        if chart == "icicle":  # same hierarchy dataframe, sub-code rollup included
+            fig = px.icicle(df, names='item', parents='parent', values='value', branchvalues='total',
+                            color='item', color_discrete_map=colors_map, title=title)
+            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable
+            return fig
+        # Sankey: nodes are categories and codes, links flow parent to child with the child total
+        labels = []
+        index_by_name = {}
+        for name in list(df['parent']) + list(df['item']):
+            if name != "" and name not in index_by_name:
+                index_by_name[name] = len(labels)
+                labels.append(name)
+        sources = []
+        targets = []
+        values = []
+        for _index, row in df.iterrows():
+            if row['parent'] == "" or row['item'] not in index_by_name or row['parent'] not in index_by_name:
+                continue
+            sources.append(index_by_name[row['parent']])
+            targets.append(index_by_name[row['item']])
+            values.append(row['value'])
+        if not sources:
+            return None  # no parent-child links to draw
+        node_colors = [colors_map.get(lbl, '#BFBFBF') for lbl in labels]
+        fig = go.Figure(go.Sankey(
+            node=dict(label=labels, color=node_colors, pad=15, thickness=18),
+            link=dict(source=sources, target=targets, value=values)))
+        fig.update_layout(title=title, font_size=10)
+        return fig
 
     def hierarchy_code_frequency(self, chart="sunburst"):
         """ Count of codes across text, images and A/V.
@@ -1592,20 +2351,7 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['value'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        if chart == "sunburst":
-            fig = px.sunburst(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                              color='item', color_discrete_map=colors_map,
-                              title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_count")
-        if chart == "treemap":
-            fig = px.treemap(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                             color='item', color_discrete_map=colors_map,
-                             title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_count")
+        return self._render_hierarchy_figure(df[mask], colors_map, chart, title + subtitle)
 
     def hierarchy_code_volume_by_characters(self, chart="sunburst"):
         """ Count of code characters across text files.
@@ -1691,20 +2437,7 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['value'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        if chart == "sunburst":
-            fig = px.sunburst(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                              color='item', color_discrete_map=colors_map,
-                              title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable <- L
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_text_characters")
-        if chart == "treemap":
-            fig = px.treemap(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                             color='item', color_discrete_map=colors_map,
-                             title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable <- L
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_text_characters")
+        return self._render_hierarchy_figure(df[mask], colors_map, chart, title + subtitle)
 
     def hierarchy_code_volume_by_area(self, chart="sunburst"):
         """ Count of coded image areas across image files.
@@ -1778,20 +2511,7 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['value'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        if chart == "sunburst":
-            fig = px.sunburst(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                              color='item', color_discrete_map=colors_map,
-                              title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable <- L
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_image_area")
-        if chart == "treemap":
-            fig = px.treemap(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                             color='item', color_discrete_map=colors_map,
-                             title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable <- L
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_image_area")
+        return self._render_hierarchy_figure(df[mask], colors_map, chart, title + subtitle)
 
     def hierarchy_code_volume_by_segments(self, chart="sunburst"):
         """ Count of codes segment durations across audio/video files.
@@ -1865,67 +2585,471 @@ class ViewCharts(QDialog):
         if cutoff != "":
             mask = df['value'] >= int(cutoff)
             subtitle += _("Values") + " >= " + cutoff
-        if chart == "sunburst":
-            fig = px.sunburst(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                              color='item', color_discrete_map=colors_map,
-                              title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable <- L
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_av_segments")
-        if chart == "treemap":
-            fig = px.treemap(df[mask], names='item', parents='parent', values='value', branchvalues='total',
-                             color='item', color_discrete_map=colors_map,
-                             title=title + subtitle)
-            self._apply_code_colours(fig, colors_map)  # sectors match code colours, labels stay readable <- L
-            fig.show()
-            self.helper_export_html(fig, f"{chart.capitalize()}_chart_code_av_segments")
+        return self._render_hierarchy_figure(df[mask], colors_map, chart, title + subtitle)
 
-    # ATTRIBUTES CHARTS SECTION
-    def fill_combobox_attributes(self):
-        """ Fill attributes if case or file is selected.
-            attribute keys = name, memo, caseOrFile, valuetype
+    @staticmethod
+    def _to_gray_hex(color):
+        """ Colour to its grayscale equivalent via luminance (ITU-R 601).
+        Accepts hex and CSS named colours; anything unparseable is returned as is.
         """
 
-        list_char = [""]
-        list_num = [""]
-        if self.ui.radioButton_file.isChecked():
-            for a in self.attributes:
-                if a['caseOrFile'] == "file" and a['valuetype'] == "character":
-                    list_char.append(a['name'])
-                if a['caseOrFile'] == "file" and a['valuetype'] == "numeric":
-                    list_num.append(a['name'])
+        from PIL import ImageColor
+        try:
+            r, g, b = ImageColor.getrgb(str(color))[:3]
+        except ValueError:
+            return color
+        luminance = int(round(0.299 * r + 0.587 * g + 0.114 * b))
+        return f"#{luminance:02x}{luminance:02x}{luminance:02x}"
+
+    def _grayscale_figure(self, fig):
+        """ Convert every trace colour to grayscale for print publications.
+        Codes with similar luminance become similar grays, a known limitation of
+        black and white figures.
+        """
+
+        convert = self._to_gray_hex
+
+        def convert_value(value):
+            if value is None:
+                return None
+            if isinstance(value, (list, tuple)):
+                return [convert(v) if v is not None else None for v in value]
+            return convert(value)
+
+        for trace in fig.data:
+            try:
+                if trace.type in ('sunburst', 'treemap', 'icicle', 'pie'):
+                    if trace.marker is not None and trace.marker.colors is not None:
+                        trace.marker.colors = convert_value(list(trace.marker.colors))
+                elif trace.type == 'sankey':
+                    if trace.node.color is not None:
+                        trace.node.color = convert_value(list(trace.node.color))
+                    if trace.link.color is not None:
+                        trace.link.color = convert_value(list(trace.link.color))
+                elif trace.type == 'heatmap':
+                    trace.colorscale = 'Greys'
+                    fig.update_layout(coloraxis_colorscale='Greys')
+                else:  # bar, scatter, scatterpolar, histogram
+                    if trace.marker is not None and trace.marker.color is not None:
+                        trace.marker.color = convert_value(trace.marker.color)
+                    line = getattr(trace, 'line', None)
+                    if line is not None and line.color is not None:
+                        trace.line.color = convert_value(line.color)
+                    if getattr(trace, 'fillcolor', None) is not None:
+                        trace.fillcolor = convert_value(trace.fillcolor)
+            except Exception as err:
+                logger.debug(f"grayscale trace skip: {err}")
+        # Tick label swatches carry their colour inside html, convert those too
+        for axis_name in ('xaxis', 'yaxis'):
+            axis = fig.layout[axis_name]
+            if axis is not None and axis.ticktext:
+                axis.ticktext = [re.sub(r"color:(#[0-9a-fA-F]{6})",
+                                        lambda m: 'color:' + convert(m.group(1)), text)
+                                 for text in axis.ticktext]
+        grays = ['#111111', '#555555', '#888888', '#aaaaaa', '#333333',
+                 '#777777', '#999999', '#cccccc']
+        try:
+            fig.update_layout(colorway=grays, piecolorway=grays, sunburstcolorway=grays,
+                              treemapcolorway=grays, iciclecolorway=grays)
+        except Exception as err:
+            logger.debug(f"grayscale colorway skip: {err}")
+        return fig
+
+    def _sankey_two_column_figure(self, left_items, right_items, counts, title):
+        """ Build a two column sankey figure.
+        Args:
+            left_items : list of (name, colour) for the left column, e.g. codes
+            right_items : list of (name, colour) for the right column, e.g. cases
+            counts : dict {(left_index, right_index): value}
+            title : String chart title
+        Return: plotly Figure, or None when there is nothing to draw.
+        """
+
+        cutoff = max(self._count_cutoff(), 1)
+        links = [(li, ri, value) for (li, ri), value in counts.items() if value >= cutoff]
+        if not links:
+            return None
+        # Keep only the nodes that take part in a link, remapping indexes
+        used_left = sorted({li for li, _ri, _v in links})
+        used_right = sorted({ri for _li, ri, _v in links})
+        left_map = {old: new for new, old in enumerate(used_left)}
+        right_map = {old: new + len(used_left) for new, old in enumerate(used_right)}
+        labels = [left_items[i][0] for i in used_left] + [right_items[i][0] for i in used_right]
+        colors = [left_items[i][1] for i in used_left] + [right_items[i][1] for i in used_right]
+        fig = go.Figure(go.Sankey(
+            node=dict(label=labels, color=colors, pad=15, thickness=18),
+            link=dict(source=[left_map[li] for li, _ri, _v in links],
+                      target=[right_map[ri] for _li, ri, _v in links],
+                      value=[value for _li, _ri, value in links])))
+        fig.update_layout(title=title, font_size=10)
+        return fig
+
+    def sankey_cooccurrence(self):
+        """ Sankey of text co-occurrences: overlapping coded text segments in the same
+        file, flowing from one code to the other. Pairs are deduplicated (a < b). """
+
+        owner, subtitle = self.owner_and_subtitle_helper()
+        case_file_name, file_ids = self.get_file_ids()
+        title = _('Sankey - code co-occurrence in text') + subtitle
+        allowed_cids = {c['cid'] for c in self.codes}
+        sql = ("select a.cid, b.cid, count(*) from code_text a join code_text b "
+               "on a.fid = b.fid and a.cid < b.cid and a.pos0 < b.pos1 and b.pos0 < a.pos1 "
+               "where a.owner like ? and b.owner like ?")
+        if file_ids != "":
+            sql += " and a.fid" + file_ids
+        sql += self._inside_case_text_sql("a") + self._inside_case_text_sql("b")
+        sql += " group by a.cid, b.cid"
+        cur = self.app.conn.cursor()
+        cur.execute(sql, [owner, owner])
+        pair_counts = {}
+        involved_cids = []
+        for cid_a, cid_b, count in cur.fetchall():
+            if cid_a not in allowed_cids or cid_b not in allowed_cids:
+                continue
+            for cid in (cid_a, cid_b):
+                if cid not in involved_cids:
+                    involved_cids.append(cid)
+            pair_counts[(cid_a, cid_b)] = count
+        if not pair_counts:
+            return None
+        codes_by_cid = {c['cid']: c for c in self.codes}
+        index_by_cid = {cid: i for i, cid in enumerate(involved_cids)}
+        nodes = [(codes_by_cid[cid]['name'], codes_by_cid[cid].get('color') or '#BFBFBF')
+                 for cid in involved_cids]
+        counts = {(index_by_cid[a], index_by_cid[b]): value for (a, b), value in pair_counts.items()}
+        # The same codes appear on both sides, left as source and right as target
+        return self._sankey_two_column_figure(nodes, nodes, counts, title)
+
+    def _codings_by_code_and_group(self, grouper):
+        """ Coding counts per (code, case) or per (code, file), across the three coding tables.
+        Shared by the sankey and by the coding matrix. Text codings count for a case when they are
+        inside the text assigned to the case, as in the stacked bar charts.
+        Args:
+            grouper : String "case" or "file"
+        Returns:
+            ({(cid, group name): count}, [group names]) """
+
+        owner, _subtitle = self.owner_and_subtitle_helper()
+        _case_file_name, file_ids = self.get_file_ids()
+        cur = self.app.conn.cursor()
+        allowed_cids = {c['cid'] for c in self.codes}
+        counts_by_pair = {}
+        group_names = []
+        for table, fid_col, key in (("code_text", "fid", "ctid"), ("code_image", "id", "imid"),
+                                    ("code_av", "id", "avid")):
+            if grouper == "case" and table == "code_text":
+                sql = ("select code_text.cid, cases.name, count(distinct code_text.ctid) from code_text "
+                       "join case_text on case_text.fid = code_text.fid and code_text.pos0 >= case_text.pos0 "
+                       "and code_text.pos1 <= case_text.pos1 "
+                       "join cases on cases.caseid = case_text.caseid where code_text.owner like ?")
+            elif grouper == "case":
+                sql = (f"select {table}.cid, cases.name, count(distinct {table}.{key}) from {table} "
+                       f"join (select distinct caseid, fid from case_text) case_text "
+                       f"on case_text.fid = {table}.{fid_col} "
+                       f"join cases on cases.caseid = case_text.caseid where {table}.owner like ?")
+            else:
+                sql = (f"select {table}.cid, source.name, count(*) from {table} "
+                       f"join source on source.id = {table}.{fid_col} "
+                       f"where {table}.owner like ?")
+            if file_ids != "":
+                sql += f" and {table}.{fid_col}" + file_ids
+            if table == "code_text":
+                sql += self._inside_case_text_sql()
+            sql += f" group by {table}.cid, 2"
+            cur.execute(sql, [owner])
+            for cid, group_name, count in cur.fetchall():
+                if cid not in allowed_cids:
+                    continue
+                if group_name not in group_names:
+                    group_names.append(group_name)
+                key_ = (cid, group_name)
+                counts_by_pair[key_] = counts_by_pair.get(key_, 0) + count
+        group_names.sort(key=str.casefold)
+        return counts_by_pair, group_names
+
+    def _sankey_codes_by_grouper(self, grouper):
+        """ Coding counts per (code, case) or per (code, file) as a codes -> cases/files
+        sankey.
+        Args:
+            grouper : String "case" or "file"
+        """
+
+        owner, subtitle = self.owner_and_subtitle_helper()
+        if grouper == "case":
+            title = _('Sankey - codes by case') + subtitle
         else:
-            for a in self.attributes:
-                if a['caseOrFile'] == "case" and a['valuetype'] == "character":
-                    list_char.append(a['name'])
-                if a['caseOrFile'] == "case" and a['valuetype'] == "numeric":
-                    list_num.append(a['name'])
-        self.ui.comboBox_num_attributes.blockSignals(True)
-        self.ui.comboBox_char_attributes.blockSignals(True)
-        self.ui.comboBox_num_attributes.clear()
-        self.ui.comboBox_char_attributes.clear()
-        self.ui.comboBox_char_attributes.addItems(list_char)
-        self.ui.comboBox_num_attributes.addItems(list_num)
-        self.ui.comboBox_num_attributes.blockSignals(False)
-        self.ui.comboBox_char_attributes.blockSignals(False)
+            title = _('Sankey - codes by document') + subtitle
+        counts_by_pair, group_names = self._codings_by_code_and_group(grouper)
+        if not counts_by_pair:
+            return None
+        codes_by_cid = {c['cid']: c for c in self.codes}
+        involved_cids = sorted({cid for cid, _g in counts_by_pair}, key=lambda c: codes_by_cid[c]['name'])
+        left = [(codes_by_cid[cid]['name'], codes_by_cid[cid].get('color') or '#BFBFBF')
+                for cid in involved_cids]
+        right = [(name, '#BFBFBF') for name in group_names]
+        cid_index = {cid: i for i, cid in enumerate(involved_cids)}
+        group_index = {name: i for i, name in enumerate(group_names)}
+        counts = {(cid_index[cid], group_index[name]): value
+                  for (cid, name), value in counts_by_pair.items()}
+        return self._sankey_two_column_figure(left, right, counts, title)
 
-        if self.ui.comboBox_char_attributes.currentIndex() == -1 and len(list_char) > 0:
-            self.ui.comboBox_char_attributes.setCurrentIndex(0)
-        if self.ui.comboBox_num_attributes.currentIndex() == -1 and len(list_num) > 0:
-            self.ui.comboBox_num_attributes.setCurrentIndex(0)
+    def sankey_codes_by_cases(self):
+        """ Sankey of coding counts flowing from codes to cases. """
 
-    def character_attribute_charts(self):
-        """ Character attributes are displayed as counts via bar charts. """
+        return self._sankey_codes_by_grouper("case")
+
+    def sankey_codes_by_files(self):
+        """ Sankey of coding counts flowing from codes to documents. """
+
+        return self._sankey_codes_by_grouper("file")
+
+    def _bubble_matrix_figure(self, x_labels, y_labels, values, title, x_title, colour_by_row,
+                              percent=False):
+        """ Matrix display: rows are codes, columns are files, cases or codes. Every cell
+        with a value is a bubble whose area is the value and whose colour is the code
+        colour of its row. Empty cells stay empty, which keeps sparse matrices readable,
+        and the size comparison is immediate across the whole grid.
+
+        Args:
+            values : list of rows, each a list of numbers aligned with x_labels
+            colour_by_row : list of colours, one per row
+            percent : values are percentages, shown with a % sign
+        """
+
+        xs, ys, sizes, colours, texts = [], [], [], [], []
+        for row, y_label in enumerate(y_labels):
+            for col, x_label in enumerate(x_labels):
+                value = values[row][col]
+                if not value:
+                    continue
+                xs.append(x_label)
+                ys.append(y_label)
+                sizes.append(value)
+                colours.append(colour_by_row[row])
+                texts.append(f"{value:.1f}%" if percent else str(int(value)))
+        if not sizes:
+            return None
+        max_size = max(sizes)
+        # Area proportional to the value, with a floor so small counts stay visible
+        sizeref = 2.0 * max_size / (40.0 ** 2)
+        show_text = len(sizes) <= 60
+        fig = go.Figure(go.Scatter(
+            x=xs, y=ys, mode='markers+text' if show_text else 'markers',
+            text=texts if show_text else None,
+            textposition='middle center', textfont=dict(size=9, color='#111111'),
+            marker=dict(size=sizes, sizemode='area', sizeref=sizeref, sizemin=14 if show_text else 5,
+                        color=colours, line=dict(width=0.8, color='#5a5a5a')),
+            customdata=texts,
+            hovertemplate='%{y}<br>%{x}<br>%{customdata}<extra></extra>'))
+        fig.update_layout(title=title, xaxis_title=x_title, yaxis_title=_('Code'),
+                          showlegend=False)
+        fig.update_xaxes(type='category', categoryorder='array', categoryarray=list(x_labels),
+                         side='top', tickangle=-40, showgrid=True, gridcolor='#e6e6e6')
+        # First code at the top, as in a printed matrix
+        fig.update_yaxes(type='category', categoryorder='array',
+                         categoryarray=list(reversed(y_labels)),
+                         showgrid=True, gridcolor='#e6e6e6')
+        self._size_grid_figure(fig, len(y_labels), len(x_labels))  # readable labels
+        return fig
+
+    def matrix_codes_by_grouper(self, grouper, percent=False):
+        """ Coding matrix: codes against files or cases. A matrix display in the sense of
+        Miles, Huberman and Saldana, drawn as a bubble grid. Counts come from the three
+        coding tables, as in every other chart here.
+
+        Args:
+            grouper : String "case" or "file"
+            percent : normalise each column, i.e. the share of that file or case codings
+                      that belongs to each code. Comparable across files of different sizes.
+        """
+
+        owner, subtitle = self.owner_and_subtitle_helper()
+        counts_by_pair, group_names = self._codings_by_code_and_group(grouper)
+        if not counts_by_pair:
+            return None
+        cutoff = self._count_cutoff()
+        codes_by_cid = {c['cid']: c for c in self.codes}
+        # Only codes and groups that hold codings: an all empty row or column is noise
+        used_cids = [c['cid'] for c in self.codes if any(cid == c['cid'] for cid, _g in counts_by_pair)]
+        used_groups = [g for g in group_names if any(gr == g for _c, gr in counts_by_pair)]
+        column_totals = {g: sum(v for (_c, gr), v in counts_by_pair.items() if gr == g)
+                         for g in used_groups}
+        values = []
+        for cid in used_cids:
+            row = []
+            for group in used_groups:
+                value = counts_by_pair.get((cid, group), 0)
+                if percent and column_totals[group]:
+                    value = 100.0 * value / column_totals[group]
+                if value < cutoff:
+                    value = 0
+                row.append(value)
+            values.append(row)
+        y_labels = [codes_by_cid[cid]['name'] for cid in used_cids]
+        colour_by_row = [codes_by_cid[cid].get('color') or '#BFBFBF' for cid in used_cids]
+        if grouper == "case":
+            title = _('Coding matrix - codes by case')
+            x_title = _('Case')
+        else:
+            title = _('Coding matrix - codes by file')
+            x_title = _('File')
+        if percent:
+            title += " " + _('(% of column)')
+        return self._bubble_matrix_figure(used_groups, y_labels, values, title + subtitle,
+                                          x_title, colour_by_row, percent)
+
+    def matrix_code_relations(self):
+        """ Code relations matrix: codes against codes, each bubble the number of relations
+        of the selected type between the two codes in the coded text. The relation types
+        (Exact, Inclusion, Overlap, Proximity) and their rules are QualCoder's own, shared
+        with the Code relations report through code_relation_type.
+        Relations are computed within each file, between segments of different codes, for
+        the selected coder, exactly as the report does.
+        """
+
+        owner, subtitle = self.owner_and_subtitle_helper()
+        case_file_name, file_ids = self.get_file_ids()
+        selected = self.selected_relation_types()
+        try:
+            max_gap = int(self.ui.lineEdit_proximity.text())
+        except ValueError:
+            max_gap = 0
+        allowed_cids = {c['cid'] for c in self.codes}
+        if not allowed_cids:
+            return None
+        cur = self.app.conn.cursor()
+        sql = "select fid, cid, pos0, pos1 from code_text where owner like ?"
+        if file_ids != "":
+            sql += " and fid" + file_ids
+        sql += self._inside_case_text_sql() + " order by fid, pos0"
+        cur.execute(sql, [owner])
+        by_file = {}
+        for fid, cid, pos0, pos1 in cur.fetchall():
+            if cid in allowed_cids:
+                by_file.setdefault(fid, []).append((cid, pos0, pos1))
+        # Segments are ordered by pos0, so once a segment starts beyond the window of
+        # interest no later segment can relate to the current one: the scan stops there.
+        # Same pairs as the report's full comparison, without its quadratic cost.
+        window = max_gap if ('P' in selected and max_gap > 0) else 0
+        unlimited_proximity = 'P' in selected and max_gap == 0
+        pair_counts = {}
+        for codings in by_file.values():
+            for i, (cid_a, pos0_a, pos1_a) in enumerate(codings):
+                for cid_b, pos0_b, pos1_b in codings[i + 1:]:
+                    if not unlimited_proximity and pos0_b > pos1_a + window:
+                        break
+                    if cid_a == cid_b:
+                        continue  # the report ignores relations of a code with itself
+                    relation, distance = code_relation_type(pos0_a, pos1_a, pos0_b, pos1_b)
+                    if relation not in selected:
+                        continue
+                    if relation == 'P' and 0 < max_gap < distance:
+                        continue
+                    key = (min(cid_a, cid_b), max(cid_a, cid_b))
+                    pair_counts[key] = pair_counts.get(key, 0) + 1
+        if not pair_counts:
+            return None
+        cutoff = self._count_cutoff()
+        codes_by_cid = {c['cid']: c for c in self.codes}
+        involved = [c['cid'] for c in self.codes
+                    if any(c['cid'] in pair for pair in pair_counts)]
+        index = {cid: i for i, cid in enumerate(involved)}
+        values = [[0] * len(involved) for _ in involved]
+        for (cid_a, cid_b), count in pair_counts.items():
+            if count < cutoff:
+                continue
+            values[index[cid_a]][index[cid_b]] = count
+            values[index[cid_b]][index[cid_a]] = count  # symmetric
+        labels = [codes_by_cid[cid]['name'] for cid in involved]
+        colour_by_row = [codes_by_cid[cid].get('color') or '#BFBFBF' for cid in involved]
+        relation_label = self.ui.comboBox_relation.currentText()
+        title = _('Code relations matrix') + " - " + relation_label
+        fig = self._bubble_matrix_figure(labels, labels, values, title + subtitle,
+                                         _('Code'), colour_by_row)
+        if fig is not None:
+            # The columns are codes too, so they carry the code colour on their labels
+            self._code_colours_on_axis(fig, labels, 'x')
+        return fig
+
+    def timeline_coding_history(self, data_key):
+        """ Timeline of when each code was created (code_name.date, diamond markers)
+        and when and where it was applied (coding tables, circle markers).
+        Markers keep each code colour. Modeled on the historical timeline export of
+        the code frequencies report.
+        Args:
+            data_key : String 'events', 'creations' or 'applications'
+        """
+
+        owner, subtitle = self.owner_and_subtitle_helper()
+        case_file_name, file_ids = self.get_file_ids()
+        codes_by_cid = {c['cid']: c for c in self.codes}
+        events = []  # (date, code name, event, document, coder)
+        if data_key in ("events", "creations"):
+            for c in self.codes:
+                if c.get('date'):
+                    events.append((c['date'], c['name'], _('Creation'), '', c.get('owner', '')))
+        if data_key in ("events", "applications"):
+            cur = self.app.conn.cursor()
+            cur.execute("select id, name from source")
+            file_names = dict(cur.fetchall())
+            for table, fid_col in (("code_text", "fid"), ("code_image", "id"), ("code_av", "id")):
+                sql = f"select cid, date, {fid_col}, owner from {table} where owner like ?"
+                if file_ids != "":
+                    sql += f" and {fid_col}" + file_ids
+                if table == "code_text":
+                    sql += self._inside_case_text_sql()
+                cur.execute(sql, [owner])
+                for cid, date_, fid, owner_ in cur.fetchall():
+                    if cid in codes_by_cid and date_:
+                        events.append((date_, codes_by_cid[cid]['name'], _('Application'),
+                                       file_names.get(fid, ''), owner_))
+        df = pd.DataFrame(events, columns=['Date', 'Code', 'Event', 'Document', 'Coder'])
+        # Creation dates can be date-only while application dates carry a time part.
+        # format='mixed' (pandas >= 2.0) parses per element; older pandas already does.
+        try:
+            df['Date'] = pd.to_datetime(df['Date'], errors='coerce', format='mixed')
+        except (TypeError, ValueError):
+            df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
+        df = df.dropna(subset=['Date'])
+        if df.empty:
+            return None
+        # Dataset kept for the browser export, "download the database" as CSV
+        export_df = df.sort_values('Date')
+        self.current_data_csv = export_df.to_csv(index=False)
+        creations = int((df['Event'] == _('Creation')).sum())
+        applications = int((df['Event'] == _('Application')).sum())
+        self.current_data_kpis = [(_('Codes created'), creations),
+                                  (_('Coding applications'), applications)]
+        colours_by_name = {c['name']: (c.get('color') or '#888888') for c in self.codes}
+        title = _('Coding history') + subtitle
+        fig = go.Figure()
+        for event_name, symbol, size in ((_('Creation'), 'diamond', 12),
+                                         (_('Application'), 'circle', 8)):
+            sub = df[df['Event'] == event_name]
+            if sub.empty:
+                continue
+            marker_colours = [colours_by_name.get(code, '#888888') for code in sub['Code']]
+            fig.add_trace(go.Scatter(
+                x=sub['Date'], y=sub['Code'], mode='markers', name=event_name,
+                marker=dict(symbol=symbol, size=size, color=marker_colours,
+                            line=dict(width=1, color='#444444')),
+                customdata=list(zip(sub['Document'], sub['Coder'])),
+                hovertemplate=('%{y}<br>%{x}<br>' + _('Document: ') + '%{customdata[0]}<br>'
+                               + _('Coder: ') + '%{customdata[1]}<extra>' + event_name + '</extra>')))
+        fig.update_layout(title=title, xaxis_title=_('Date'), yaxis_title=_('Code'),
+                          legend_title=_('Event'))
+        return fig
+
+    def character_attribute_charts(self, attribute):
+        """ Character attributes are displayed as counts via bar charts.
+        Args:
+            attribute : String attribute name """
 
         file_or_case = "case"
         if self.ui.radioButton_file.isChecked():
             file_or_case = "file"
-        attribute = self.ui.comboBox_char_attributes.currentText()
         title = _("Attribute bar chart")
         subtitle = "<br><sup>" + _(file_or_case) + _(" attribute: ") + attribute
-        self.ui.comboBox_char_attributes.blockSignals(True)
-        self.ui.comboBox_char_attributes.setCurrentIndex(0)
-        self.ui.comboBox_char_attributes.blockSignals(False)
 
         cur = self.app.conn.cursor()
         cur.execute(
@@ -1940,22 +3064,20 @@ class ViewCharts(QDialog):
         # Create pandas DataFrame
         data = {'Value': labels, 'Count': values}
         df = pd.DataFrame(data)
-        fig = px.bar(df, x='Count', y='Value', orientation='h', title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Bar_chart_attribute")
+        if df.empty:
+            return None
+        return px.bar(df, x='Count', y='Value', orientation='h', title=title + subtitle)
 
-    def numeric_attribute_charts(self):
-        """ Character attributes are displayed as boxplot charts. """
+    def numeric_attribute_charts(self, attribute):
+        """ Numeric attributes are displayed as histogram charts.
+        Args:
+            attribute : String attribute name """
 
         file_or_case = "case"
         if self.ui.radioButton_file.isChecked():
             file_or_case = "file"
-        attribute = self.ui.comboBox_num_attributes.currentText()
         title = _("Attribute histogram")
         subtitle = "<br><sup>" + _(file_or_case) + _(" attribute: ") + attribute
-        self.ui.comboBox_num_attributes.blockSignals(True)
-        self.ui.comboBox_num_attributes.setCurrentIndex(0)
-        self.ui.comboBox_num_attributes.blockSignals(False)
 
         cur = self.app.conn.cursor()
         # Keep decimals, skip empty values
@@ -1968,11 +3090,10 @@ class ViewCharts(QDialog):
         # Create pandas DataFrame
         data = {attribute: values}
         df = pd.DataFrame(data)
-        fig = px.histogram(df, x=attribute, title=title + subtitle)
-        fig.show()
-        self.helper_export_html(fig, "Histogram_attribute")
+        if df.empty:
+            return None
+        return px.histogram(df, x=attribute, title=title + subtitle)
 
-    # HEATMAP CHARTS SECTION
     def heatmap_counter_by_file_and_code(self, owner, fid, cid, caseid=None):
         """ Get count of codings for this code and this file.
          Use spinbox_count_max to limit maximum counts for codes.
@@ -2012,30 +3133,29 @@ class ViewCharts(QDialog):
             count = max_count
         return count
 
-    def make_heatmap(self):
+    def make_heatmap(self, heatmap_type):
         """ Make a heat map based on cases or files.
         Use code count as the basic unit of measurement.
-        Filters: Coder, selected category.
+        Filters: Coder, selected category, selected parent code.
         Exclude from filters: Count; selected file; selected case
+        Args:
+            heatmap_type : String "File", "Case" or "Cooccurrence"
         TODO include in filters: Selected Attributes for Cases - uses attribute_file_ids and attributes_msg
         """
 
-        self.get_selected_categories_and_codes()
         codes = deepcopy(self.codes)
         if len(codes) > 40:
             codes = codes[:40]
             Message(self.app, _("Too many codes"), _("Too many codes for display. Restricted to 40")).exec()
         # Filters
-        heatmap_type = self.ui.comboBox_heatmap.currentData()  # canonical key, translation-safe
-        if heatmap_type in (None, ""):
-            return
-        title = self.ui.comboBox_heatmap.currentText() + " " + _("Heatmap")
-        self.get_selected_categories_and_codes()
+        titles = {"File": _("File") + " " + _("Heatmap"), "Case": _("Case") + " " + _("Heatmap"),
+                  "Cooccurrence": _("Code co-occurrence heatmap")}
+        if heatmap_type not in titles:
+            return None
+        title = titles[heatmap_type]
         y_labels = []
         for c in codes:
             y_labels.append(c['name'])
-        category = self.ui.comboBox_category.currentText()
-        self.ui.lineEdit_filter.setText("")
         self.ui.comboBox_case.setCurrentIndex(0)
         self.ui.comboBox_file.setCurrentIndex(0)
         owner, subtitle = self.owner_and_subtitle_helper()
@@ -2090,7 +3210,6 @@ class ViewCharts(QDialog):
                     data.append(code_counts)
             else:
                 attr_msg, file_ids_txt = self.get_file_ids()
-                # print(self.attribute_case_ids_and_names)
                 for c in self.attribute_case_ids_and_names:
                     x_labels.append(c[1])
                 # Calculate the frequency of each code in each file
@@ -2105,22 +3224,46 @@ class ViewCharts(QDialog):
                             case_counts += self.heatmap_counter_by_file_and_code(owner, fid[0], code_['cid'], c[0])
                         code_counts.append(case_counts)
                     data.append(code_counts)
-        if not data or not x_labels:
-            Message(self.app, _("No data"), _("No data")).exec()
-            self.ui.comboBox_heatmap.blockSignals(True)
-            self.ui.comboBox_heatmap.setCurrentIndex(0)
-            self.ui.comboBox_heatmap.blockSignals(False)
-            return
+        if heatmap_type == "Cooccurrence":
+            # Symmetric codes x codes matrix of overlapping coded text segments
+            x_labels = y_labels
+            index_by_cid = {c['cid']: i for i, c in enumerate(codes)}
+            data = [[0] * len(codes) for _ in codes]
+            file_ids = ""
+            if self.attribute_file_ids:
+                attr_msg, file_ids = self.get_file_ids()
+            sql = ("select a.cid, b.cid, count(*) from code_text a join code_text b "
+                   "on a.fid = b.fid and a.cid < b.cid and a.pos0 < b.pos1 and b.pos0 < a.pos1 "
+                   "where a.owner like ? and b.owner like ?")
+            if file_ids != "":
+                sql += " and a.fid" + file_ids
+            sql += " group by a.cid, b.cid"
+            cur.execute(sql, [owner, owner])
+            try:
+                max_count = int(self.ui.lineEdit_count_limiter.text())
+            except ValueError:
+                max_count = 0  # No limit
+            for cid_a, cid_b, count in cur.fetchall():
+                if cid_a not in index_by_cid or cid_b not in index_by_cid:
+                    continue
+                if max_count > 0:
+                    count = min(count, max_count)
+                data[index_by_cid[cid_a]][index_by_cid[cid_b]] = count
+                data[index_by_cid[cid_b]][index_by_cid[cid_a]] = count
+        if not data or not x_labels or not any(any(row) for row in data):
+            return None
         # Create the plot
+        x_axis_label = _("Codes") if heatmap_type == "Cooccurrence" else heatmap_type
         fig = px.imshow(data,
-                        labels=dict(x=heatmap_type, y="Codes", color="Count"),
+                        labels=dict(x=x_axis_label, y="Codes", color="Count"),
                         x=x_labels,
                         y=y_labels,
                         title=title + subtitle
                         )
-        fig.update_xaxes(side="top")
-        fig.show()
-        self.helper_export_html(fig, f"Heatmap_codes_by_{heatmap_type.lower()}")
-        self.ui.comboBox_heatmap.blockSignals(True)
-        self.ui.comboBox_heatmap.setCurrentIndex(0)
-        self.ui.comboBox_heatmap.blockSignals(False)
+        fig.update_xaxes(side="top", tickangle=-45)
+        # Cells carry a count scale, so the code colour goes on the tick labels
+        self._code_colours_on_axis(fig, y_labels, 'y')
+        if heatmap_type == "Cooccurrence":
+            self._code_colours_on_axis(fig, x_labels, 'x')
+        self._size_grid_figure(fig, len(y_labels), len(x_labels))
+        return fig

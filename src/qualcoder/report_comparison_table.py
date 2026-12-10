@@ -33,6 +33,7 @@ from sqlite3 import IntegrityError
 
 from .GUI.ui_comparison_table import Ui_Dialog_Comparisons
 from .helpers import ExportDirectoryPathDialog, Message, DialogCodeInText, DialogCodeInImage, DialogCodeInAV, msecs_to_hours_mins_secs
+from .ribbon_bar import RibbonBar
 from .select_items import DialogSelectItems
 
 
@@ -61,7 +62,7 @@ class DialogReportComparisonTable(QtWidgets.QDialog):
         self.setStyleSheet(font)
         self.ui.pushButton_export.setIcon(qta.icon('mdi6.export', options=[{'scale_factor': 1.4}]))
         self.ui.pushButton_export.pressed.connect(self.export_to_excel)
-        self.ui.pushButton_select_files.setIcon(qta.icon('mdi6.file-multiple', options=[{'scale_factor': 1.2}]))
+        self.ui.pushButton_select_files.setIcon(qta.icon('mdi6.file-outline', options=[{'scale_factor': 1.2}]))
         self.ui.pushButton_select_files.pressed.connect(self.select_files)
         self.ui.pushButton_select_cases.setIcon(qta.icon('mdi6.briefcase-outline', options=[{'scale_factor': 1.4}]))
         self.ui.pushButton_select_cases.pressed.connect(self.select_cases)
@@ -80,6 +81,7 @@ class DialogReportComparisonTable(QtWidgets.QDialog):
         self.ui.checkBox_group_selection.setEnabled(False)
         self.ui.checkBox_group_selection.stateChanged.connect(self.group_selection_changed)
         self.ui.checkBox_subcodes.stateChanged.connect(self.group_selection_changed)
+        self.ribbon = RibbonBar(self.ui.groupBox)
         self.ui.listWidget.itemPressed.connect(self.show_list_item)
         self.ui.tableWidget.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.ui.tableWidget.customContextMenuRequested.connect(self.table_menu)

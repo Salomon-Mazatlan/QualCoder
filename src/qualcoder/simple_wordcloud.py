@@ -82,6 +82,11 @@ class Wordcloud:
         reverse_colors: reverse order of the chosen color range
         ngrams: 1 for single words, >1 for n-grams
         stopwords_filepath2: alternative stopwords file path
+        save_filepath: where to save the image, a temporary file otherwise
+        open_in_browser: False when the caller shows the image itself
+        mask: numpy 2D array with the cloud shape, 255 = no words
+        frequencies: {word: count} used in place of the text
+        color_map: {word: hex colour}
     """
 
     def __init__(
@@ -96,7 +101,11 @@ class Wordcloud:
             reverse_colors=False,
             ngrams=1,
             stopwords_filepath2=None,
-            save_filepath=None):
+            save_filepath=None,
+            open_in_browser=True,
+            mask=None,
+            frequencies=None,
+            color_map=None):
         self.app = app
         self.width = width
         self.height = height
@@ -160,11 +169,18 @@ class Wordcloud:
         for u in units:
             freq[u] = freq.get(u, 0) + 1
 
+        if frequencies:
+            freq = dict(frequencies)
+
         if not freq:
             freq = {"NO WORDS": 1}
 
         # ---- COLOR HANDLING ----
         color_func, colormap = self._build_color_function()
+        if color_map:
+            def color_func(word, **_kwargs):
+                return color_map.get(word, "#888888")
+            colormap = None
 
         # ---- WORDCLOUD CONSTRUCTION ----
         wc = WordCloud(
@@ -172,6 +188,7 @@ class Wordcloud:
             height=self.height,
             max_words=self.max_words,
             background_color=self.background_color,
+            mask=mask,
             stopwords=set(self.stopwords),
             font_path=self.font_path,
             color_func=color_func,
@@ -188,11 +205,13 @@ class Wordcloud:
         # Guardar la imagen en la ruta seleccionada. Save the image to the selected path
         if save_filepath:
             wc.to_file(save_filepath)
-            webbrowser.open(save_filepath)
+            if open_in_browser:
+                webbrowser.open(save_filepath)
         else:
             temp_filepath = Path('~').expanduser() / ".qualcoder" / "wordcloud_temp.png"
             wc.to_file(temp_filepath)
-            webbrowser.open(temp_filepath)
+            if open_in_browser:
+                webbrowser.open(temp_filepath)
 
     # ---------------- helper methods ----------------
 

@@ -43,6 +43,7 @@ from .context_help import open_module_help
 from .helpers import Message, ExportDirectoryPathDialog, select_file_to_open
 
 from .memo import DialogMemo
+from .ribbon_bar import RibbonBar
 from .view_av import DialogViewAV
 from .view_image import DialogViewImage
 
@@ -91,6 +92,7 @@ class DialogCases(QtWidgets.QDialog):
         self.ui.pushButton_import_cases.clicked.connect(self.import_cases_and_attributes)
         self.ui.pushButton_export_attributes.setIcon(qta.icon('mdi6.file-export-outline', options=[{'scale_factor': 1.4}]))
         self.ui.pushButton_export_attributes.clicked.connect(self.export_attributes)
+        self.ribbon = RibbonBar(self.ui.groupBox)
         self.ui.textBrowser.setText("")
         self.ui.textBrowser.setAutoFillBackground(True)
         self.ui.textBrowser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)

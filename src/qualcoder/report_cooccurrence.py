@@ -35,6 +35,7 @@ import qtawesome as qta  # see: https://pictogrammers.com/library/mdi/
 from .GUI.ui_dialog_cooccurrence import Ui_Dialog_Coocurrence
 from .helpers import ExportDirectoryPathDialog, Message
 from .report_attributes import DialogSelectAttributeParameters
+from .ribbon_bar import RibbonBar
 from .select_items import DialogSelectItems
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,7 @@ class DialogReportCooccurrence(QtWidgets.QDialog):
             self.ui.pushButton_export_cluster_graph.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
             self.ui.pushButton_export_cluster_graph.customContextMenuRequested.connect(self.cluster_graph_menu)
             self.ui.pushButton_export_cluster_graph.pressed.connect(self.view_cluster_graph)
+        self.ribbon = RibbonBar(self.ui.groupBox)
 
         self.ui.tableWidget.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.ui.tableWidget.customContextMenuRequested.connect(self.table_menu)

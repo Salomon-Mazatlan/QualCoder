@@ -40,6 +40,7 @@ from .GUI.ui_dialog_report_code_frequencies import Ui_Dialog_reportCodeFrequenci
 from .helpers import Message, ExportDirectoryPathDialog, init_persistent_tree_header, restore_persistent_tree_widths
 from .information import DialogInformation
 from .report_attributes import DialogSelectAttributeParameters
+from .ribbon_bar import RibbonBar
 from .select_items import DialogSelectItems
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ class DialogReportCodeFrequencies(QtWidgets.QDialog):
         tree_header = self.ui.treeWidget.header()
         tree_header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         tree_header.customContextMenuRequested.connect(self._header_menu)
+        self.ribbon = RibbonBar(self.ui.groupBox)
         self.app.project_events.project_data_changed.connect(self._on_project_data_changed)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
@@ -1137,7 +1139,7 @@ class DialogReportCoderComparisons(QtWidgets.QDialog):
         self.ui.pushButton_export.setIcon(qta.icon('mdi6.export', options=[{'scale_factor': 1.4}]))
         self.ui.pushButton_help1.setIcon(qta.icon('mdi6.help'))
         self.ui.pushButton_help1.pressed.connect(self.information)
-        self.ui.label_selections.setPixmap(qta.icon('mdi6.account-multiple').pixmap(26, 28))
+        self.ui.label_coders.setPixmap(qta.icon('mdi6.account-multiple').pixmap(26, 28))
         font = f'font: {self.app.settings["fontsize"]}pt "{self.app.settings["font"]}";'
         self.setStyleSheet(font)
         font = f'font: {self.app.settings["treefontsize"]}pt "{self.app.settings["font"]}";'
@@ -1155,6 +1157,7 @@ class DialogReportCoderComparisons(QtWidgets.QDialog):
         # These signals after the tree is filled the first time
         self.ui.treeWidget.itemCollapsed.connect(self.get_collapsed)
         self.ui.treeWidget.itemExpanded.connect(self.get_collapsed)
+        self.ribbon = RibbonBar(self.ui.groupBox)
         self.app.project_events.project_data_changed.connect(self._on_project_data_changed)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:

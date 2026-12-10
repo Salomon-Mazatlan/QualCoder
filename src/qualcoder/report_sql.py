@@ -35,6 +35,7 @@ import qtawesome as qta
 from .GUI.ui_dialog_SQL import Ui_Dialog_sql
 from .helpers import ExportDirectoryPathDialog, Message
 from .highlighter import Highlighter
+from .ribbon_bar import RibbonBar
 from .save_sql_query import DialogSaveSql
 from .themes import palette_is_dark
 
@@ -96,6 +97,7 @@ class DialogSQL(QtWidgets.QDialog):
         self.ui.pushButton_csv.clicked.connect(self.export_csv_file)
         self.ui.pushButton_excel.setIcon(qta.icon('mdi6.export', options=[{'scale_factor': 1.4}]))
         self.ui.pushButton_excel.clicked.connect(self.export_excel_file)
+        self.ribbon = RibbonBar(self.ui.groupBox)
 
         self.ui.splitter.setSizes([20, 180])
         try:

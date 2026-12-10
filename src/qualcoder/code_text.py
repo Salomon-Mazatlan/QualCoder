@@ -62,6 +62,7 @@ from .GUI.ui_dialog_code_text import Ui_Dialog_code_text
 from .GUI.ui_dialog_link_coded import Ui_Dialog_link_coded
 from .memo import DialogMemo
 from .report_attributes import DialogSelectAttributeParameters
+from .ribbon_bar import RibbonBar
 from .ris import Ris
 from .select_items import DialogSelectItems  
 from .select_linked_coded import (SelectLinkedCodedSegment, delete_links_of_removed_segments, delete_segment_links,
@@ -354,6 +355,8 @@ class DialogCodeText(QtWidgets.QWidget):
         for i, key in enumerate(export_keys):
             self.ui.comboBox_export.setItemData(i, key)
         self.ui.comboBox_export.currentIndexChanged.connect(self.export_option_selected)
+        self.ribbon = RibbonBar(self.ui.groupBox, (self.ui.groupBox_file_buttons, self.ui.groupBox_coding_buttons,
+                                                   self.ui.groupBox_2, self.ui.groupBox_edit))
         # Tree widget
         self.ui.treeWidget.setDragEnabled(True)
         self.ui.treeWidget.setAcceptDrops(True)
@@ -1370,7 +1373,7 @@ class DialogCodeText(QtWidgets.QWidget):
             return
         color = ui.get_color()
         if color is not None:
-            self.ui.pushButton_default_new_code_color.setStyleSheet(f'background-color: {color}')
+            self.ui.pushButton_default_new_code_color.setIcon(qta.icon('mdi6.square-rounded', color=color))
         self.default_new_code_color = color
 
     def change_document_font(self):

@@ -498,8 +498,9 @@ lexicometry_information = f'<h2>{_("Lexicometry. Text analysis.")}</h2>\
 {_("Stemming: Removes word endings to group word variants. e.g. runs, running = run")}<br />\
 {_("Supplementary forms: Functional or grammatical words such as pronouns, prepositions, conjunctions articles and auxillary words. Excluded from clustering math.")}<br />\
 {_("Tokenization: Breaks text into units (words) called tokens.")}<br />\
-<h3>{_("Graphs tab")}</h3>\
-{_("TODO: ")}<br />\
+<h3>{_("Similarity and Correspondence tabs")}</h3>\
+{_("Similarity: graph of the forms that appear together in the same segments.")}<br />\
+{_("Correspondence: factor map of the forms against the segments or the values of a partition variable.")}<br />\
 <h3>{_("Reinert classification tab")}</h3>\
 {_("An unsupervised clustering technique used to group text segments into distinct classes based on word co-occurrence.")}<br />\
 {_("Reinert CHD: Descending Hierarchical Classification. Based on word co-occurence.")}<br />\

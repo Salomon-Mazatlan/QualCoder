@@ -54,6 +54,7 @@ from .helpers import Message, msecs_to_hours_mins_secs, DialogCodeInImage, Dialo
 from .irastats.corpus import iramuteq_token as _iramuteq_token  # shared with the IRaMuTeQ export of irastats
 from .memo import DialogMemo
 from .report_attributes import DialogSelectAttributeParameters
+from .ribbon_bar import RibbonBar
 from .ris import Ris
 from .select_items import DialogSelectItems
 from .select_linked_coded import SelectLinkedCodedSegment, delete_segment_links, get_linked_segment_keys, \
@@ -179,7 +180,7 @@ class DialogReportCodes(QtWidgets.QDialog):
         self.ui.label_search.setPixmap(qta.icon('mdi6.text-search').pixmap(26, 26))
         self.ui.label_variables.setPixmap(qta.icon('mdi6.variable').pixmap(26, 26))
         self.ui.label_matrix.setPixmap(qta.icon('mdi6.table').pixmap(26, 26))
-        self.ui.label_export_matrix.setPixmap(qta.icon('mdi6.export').pixmap(22, 22))
+        self.ui.pushButton_export_matrix.setIcon(qta.icon('mdi6.export', options=[{'scale_factor': 1.3}]))
         self.ui.label_sort.setPixmap(qta.icon('mdi6.sort').pixmap(26, 26))
         self.ui.label_text_context.setPixmap(qta.icon('mdi6.text-shadow').pixmap(26, 26))
         self.ui.label_important.setPixmap(qta.icon('mdi6.star-outline').pixmap(26, 26))
@@ -233,6 +234,7 @@ class DialogReportCodes(QtWidgets.QDialog):
         self.ui.textEdit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.ui.textEdit.customContextMenuRequested.connect(self.text_edit_menu)
         self.ui.pushButton_export_matrix.clicked.connect(self.export_matrix)
+        self.ribbon = RibbonBar(self.ui.groupBox)
         self.ui.splitter.setSizes([100, 200, 0])
         try:
             s0 = int(self.app.settings['dialogreportcodes_splitter0'])

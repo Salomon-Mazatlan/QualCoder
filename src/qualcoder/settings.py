@@ -44,6 +44,7 @@ from .coder_names import DialogCoderNames
 from .confirm_delete import DialogConfirmDelete
 from .GUI.ui_dialog_settings import Ui_Dialog_settings
 from .helpers import get_default_user_directory, Message, select_folder
+from .ribbon_bar import card_colours, card_rules
 from .themes import STYLE_OPTIONS
 
 home = os.path.expanduser('~')
@@ -84,6 +85,10 @@ BACKUP_COUNTS = [0, 1, 2, 3, 4, 5]          # comboBox_backups
 CONTEXT_CHARS = [100, 200, 300]             # comboBox_surrounding_chars  
 HIGHLIGHT_STYLE_OPTIONS = ["marker", "marker light", "underline"]
 MAIN_TABS_OPTIONS = ["top", "left"]
+# Icons of the sidebar sections, in the order of the pages in the .ui
+SECTION_ICONS = ('mdi6.cog-outline', 'mdi6.palette-outline', 'mdi6.tag-outline', 'mdi6.microphone-outline',
+                 'mdi6.history', 'mdi6.creation-outline')
+AI_SECTION = 5
 
 
 def _setting_is_true(value: Any) -> bool:
@@ -204,6 +209,7 @@ class DialogSettings(QtWidgets.QDialog):
         font = f'font: {self.app.settings["fontsize"]}pt "{self.app.settings["font"]}";'
         self.setStyleSheet(font)
         self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowType.WindowContextHelpButtonHint)
+        self._setup_sidebar_and_cards()
         new_font = QtGui.QFont(self.settings['font'], self.settings['fontsize'], QtGui.QFont.Weight.Normal)
         self.ui.lineEdit_coderName.setText(self.settings['codername'])
         self.ui.pushButton_set_coder.clicked.connect(self.set_coder)        
@@ -325,7 +331,7 @@ class DialogSettings(QtWidgets.QDialog):
             if section == 'advanced AI':
                 self.ui.pushButton_advanced_AI_options.setChecked(True)
                 self.toggle_ai_advanced_options()
-            self.ui.scrollArea.verticalScrollBar().setValue(self.ui.scrollArea.verticalScrollBar().maximum())
+            self.ui.listWidget_sections.setCurrentRow(AI_SECTION)
             # Use QTimers to briefly flash a yellow border around the AI settings
             QtCore.QTimer.singleShot(200, lambda:self.ui.widget_ai.setStyleSheet('#widget_ai {\n'
                                                                                   '   border: 3px solid yellow; \n'
@@ -336,6 +342,44 @@ class DialogSettings(QtWidgets.QDialog):
             self.ui.widget_ai.setStyleSheet('')
 
         self.load_ai_permissions()
+
+    def _setup_sidebar_and_cards(self):
+        """Icons of the sidebar and the card look shared with the ribbon bars."""
+
+        for row, icon_name in enumerate(SECTION_ICONS):
+            self.ui.listWidget_sections.item(row).setIcon(qta.icon(icon_name))
+        self.ui.pushButton_choose_directory.setIcon(qta.icon('mdi6.folder-outline'))
+        self.ui.pushButton_ai_new_profile.setIcon(qta.icon('mdi6.plus'))
+        self.ui.pushButton_advanced_AI_options.toggled.connect(self._show_advanced_options_arrow)
+        self._show_advanced_options_arrow(False)
+        colours = card_colours()
+        point_size = int(self.app.settings['fontsize'])
+        about_style = f"color: {colours['muted']}; font-size: {max(7, point_size - 2)}pt;"
+        self.ui.listWidget_sections.setStyleSheet(
+            f"QListWidget {{background: {colours['window']}; border: none; outline: 0; padding: 8px;"
+            f" border-right: 1px solid {colours['border']};}}"
+            "QListWidget::item {padding: 7px 8px; margin-bottom: 2px; border: 1px solid transparent;"
+            " border-radius: 6px;}"
+            f"QListWidget::item:hover {{background: {colours['hover']};}}"
+            f"QListWidget::item:selected {{background: {colours['card']}; color: {colours['text']};"
+            f" border-color: {colours['border']};}}")
+        self.ui.stackedWidget.setStyleSheet(
+            card_rules(point_size) +
+            f"QLabel[role=\"page_title\"] {{font-size: {round(point_size * 1.5)}pt; font-weight: 600;}}"
+            f"QLabel[role=\"about\"] {{{about_style}}}"
+            f"QLabel[role=\"field\"] {{border: 1px solid {colours['border']}; border-radius: 4px; padding: 3px 6px;}}")
+        self.ui.label_restart_note.setStyleSheet(about_style)
+        if point_size > 12:
+            # A larger font gets a larger window, within the screen
+            available = self.screen().availableGeometry()
+            self.resize(min(round(self.width() * point_size / 12), available.width() - 40),
+                        min(round(self.height() * point_size / 12), available.height() - 60))
+
+    def _show_advanced_options_arrow(self, expanded):
+        """Arrow of the advanced options button: down to open, up to close."""
+
+        icon_name = 'mdi6.chevron-up' if expanded else 'mdi6.chevron-down'
+        self.ui.pushButton_advanced_AI_options.setIcon(qta.icon(icon_name))
 
     def load_external_mcp_setting(self) -> None:
         """Restore the canonical External MCP checkbox from persisted settings."""
@@ -591,6 +635,7 @@ class DialogSettings(QtWidgets.QDialog):
                     self.ui.checkBox_AI_enable.setChecked(False)
         self.ui.comboBox_ai_profile.setEnabled(self.ui.checkBox_AI_enable.isChecked())
         self.ui.pushButton_ai_profile_edit.setEnabled(self.ui.checkBox_AI_enable.isChecked())
+        self.ui.pushButton_ai_new_profile.setEnabled(self.ui.checkBox_AI_enable.isChecked())
         self.ui.comboBox_ai_permissions.setEnabled(self.ui.checkBox_AI_enable.isChecked())
         self.ui.pushButton_advanced_AI_options.setEnabled(self.ui.checkBox_AI_enable.isChecked())
         self.ui.label_ai_model_desc.setEnabled(self.ui.checkBox_AI_enable.isChecked())
@@ -784,19 +829,6 @@ class DialogSettings(QtWidgets.QDialog):
         self.ui.comboBox_AI_model_fast.addItems(model_list)
         self.ui.comboBox_AI_model_fast.setCurrentText(curr_model_fast)
         self.ui.comboBox_AI_model_fast.lineEdit().setCursorPosition(0)
-
-    def adjust_ai_models_comboboxes(self):
-        # Adjust the width of the AI models ComboBox
-        self.ui.comboBox_AI_model_large.setMaximumWidth(self.ui.label_ai_large_contex_window.width() + 6 + self.ui.lineEdit_ai_large_context_window.width())
-        self.ui.comboBox_AI_model_fast.setMaximumWidth(self.ui.label_ai_fast_contex_window.width() + 6 + self.ui.lineEdit_ai_fast_context_window.width())        
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.adjust_ai_models_comboboxes()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.adjust_ai_models_comboboxes()
 
     def ai_language_ui_changed(self):
         self.ui.lineEdit_AI_language.setEnabled(not self.ui.checkBox_AI_language_ui.isChecked())
@@ -1008,6 +1040,8 @@ class DialogSettings(QtWidgets.QDialog):
         self.settings['mcp_external_enabled'] = (
             'True' if self.ui.checkBox_MCP_enable.isChecked() else 'False'
         )
+        if self.settings['ai_enable'] == 'True':
+            self.ui.listWidget_sections.setCurrentRow(AI_SECTION)  # Any problem found below is on this page
         if self.settings['ai_enable'] == 'True' and ai_model_index < 0:
             msg = _('Please select an AI profile or disable the AI altogether.')
             Message(self.app, _('AI profile'), msg).exec()

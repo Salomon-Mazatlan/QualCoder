@@ -58,11 +58,16 @@ from .topic_model import (
 )
 from .irastats.report_html import descstats_html, specificites_html, statistics_html
 from .irastats.report_odt import descstats_odt
+from .ribbon_bar import RibbonBar
 from .select_items import DialogSelectItems
 
 logger = logging.getLogger(__name__)
 
 LANGUAGES = ["fr", "en", "de", "es", "it", "pt"]
+# key of each analysis tab in the names of its widgets (comboBox_<key>_export, pushButton_help_<key>)
+ANALYSIS_TABS = ("stats", "sim", "ca", "reinert", "bertopic")
+RUN_BUTTONS = ("pushButton_descstats_run", "pushButton_sim_run", "pushButton_ca_run", "pushButton_reinert_run",
+               "pushButton_bertopic_run")
 
 
 class _AnalysisWorker(QtCore.QThread):
@@ -155,11 +160,10 @@ class DialogTextStats(QtWidgets.QDialog):
         self._setup_icons()
         self._init_combos()
         self._connect_signals()
-        self.splitter_graphs.setSizes([500, 500])
+        self._fill_export_lists()
         self.splitter_reinert.setSizes([350, 550])
-        self.splitter_bertopic.setSizes([400, 200])
-        self.splitter_reinert_plots.setSizes([500, 500])
-        self.splitter_topics_plots.setSizes([500, 500])
+        self.splitter_bertopic_dist.setSizes([200, 400])
+        self._show_distribution_hint()
         # embedded matplotlib canvases (replaced on each run)
         self._sim_canvas = None
         self._ca_canvas = None
@@ -168,7 +172,9 @@ class DialogTextStats(QtWidgets.QDialog):
         self._topics_canvas = None
         self._topics_dist_canvas = None
         self._popout_dialogs = []
-        self._icon_only_buttons()
+        bars = (self.groupBox_corpus, self.groupBox_stats, self.groupBox_sim, self.groupBox_ca, self.groupBox_reinert,
+                self.groupBox_bertopic)
+        self.ribbons = [RibbonBar(bar) for bar in bars]
         # embedded in the Reports tab: do not force the main window minimum size
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                            QtWidgets.QSizePolicy.Policy.Ignored)
@@ -183,39 +189,17 @@ class DialogTextStats(QtWidgets.QDialog):
             "pushButton_select_codes": "mdi6.text",
             "pushButton_build_corpus": "mdi6.play",
             "pushButton_export_iramuteq": "mdi6.export",
-            "pushButton_descstats_run": "mdi6.play",
-            "pushButton_descstats_csv": "mdi6.file-export-outline",
-            "pushButton_descstats_html": "mdi6.export",
-            "pushButton_descstats_odt": "mdi6.file-document-outline",
-            "pushButton_spec_csv": "mdi6.file-export-outline",
-            "pushButton_spec_html": "mdi6.export",
-            "pushButton_sim_run": "mdi6.play",
-            "pushButton_sim_png": "mdi6.image-outline",
-            "pushButton_ca_run": "mdi6.play",
-            "pushButton_ca_csv": "mdi6.file-export-outline",
-            "pushButton_ca_png": "mdi6.image-outline",
-            "pushButton_reinert_run": "mdi6.play",
-            "pushButton_reinert_csv": "mdi6.file-export-outline",
-            "pushButton_reinert_ca": "mdi6.grid",
-            "pushButton_reinert_dendro": "mdi6.sitemap",
-            "pushButton_bertopic_run": "mdi6.play",
-            "pushButton_bertopic_chart": "mdi6.chart-bar",
-            "pushButton_bertopic_csv": "mdi6.file-export-outline",
-            "pushButton_bertopic_dist": "mdi6.table",
-            "pushButton_sim_popout": "mdi6.open-in-new",
-            "pushButton_ca_popout": "mdi6.open-in-new",
-            "pushButton_reinert_dendro_popout": "mdi6.open-in-new",
-            "pushButton_reinert_ca_popout": "mdi6.open-in-new",
-            "pushButton_bertopic_chart_popout": "mdi6.open-in-new",
-            "pushButton_bertopic_dist_popout": "mdi6.open-in-new",
             "pushButton_info": "mdi6.help",
-            "pushButton_info_2": "mdi6.help",
-            "pushButton_info_3": "mdi6.help",
-            "pushButton_info_4": "mdi6.help"
         }
+        for key in ANALYSIS_TABS:
+            icons[f"pushButton_help_{key}"] = "mdi6.help"
+            getattr(self, f"label_{key}_export").setPixmap(qta.icon("mdi6.export").pixmap(22, 22))
+            if key != "stats":
+                icons[f"pushButton_{key}_window"] = "mdi6.open-in-new"
+        for name in RUN_BUTTONS:
+            icons[name] = "mdi6.play"
         for name, icon in icons.items():
             getattr(self, name).setIcon(qta.icon(icon, options=[{'scale_factor': 1.4}]))
-        self.ui.label_sim_halo.setPixmap(qta.icon('mdi6.circle-outline').pixmap(26, 26))
 
     def _init_combos(self):
         """Static combo contents; the partition variable combos are filled from the
@@ -239,6 +223,7 @@ class DialogTextStats(QtWidgets.QDialog):
         # sane default for the similarity graph: with minimum frequency 1, large
         # corpora build millions of edges (several GB of memory)
         self.spinBox_graph_min_freq.setValue(5)
+        self.spinBox_ca_min_freq.setValue(5)
 
     def _connect_signals(self):
         """Signal connections of the .ui widgets. """
@@ -249,35 +234,58 @@ class DialogTextStats(QtWidgets.QDialog):
         self.pushButton_build_corpus.clicked.connect(self.build_corpus)
         self.pushButton_export_iramuteq.clicked.connect(self.export_iramuteq_dialog)
         self.pushButton_descstats_run.clicked.connect(self.run_statistics)
-        self.pushButton_descstats_csv.clicked.connect(self.export_descstats_csv)
-        self.pushButton_descstats_html.clicked.connect(self.export_descstats_html)
-        self.pushButton_descstats_odt.clicked.connect(self.export_descstats_odt)
-        self.pushButton_spec_csv.clicked.connect(self.export_specificites_csv)
-        self.pushButton_spec_html.clicked.connect(self.export_specificites_html)
         self.pushButton_sim_run.clicked.connect(self.run_similarity)
-        self.pushButton_sim_png.clicked.connect(self.export_similarity_png)
         self.pushButton_ca_run.clicked.connect(self.run_ca)
-        self.pushButton_ca_csv.clicked.connect(self.export_ca_csv)
-        self.pushButton_ca_png.clicked.connect(self.export_ca_png)
         self.pushButton_reinert_run.clicked.connect(self.run_reinert)
-        self.pushButton_reinert_csv.clicked.connect(self.export_reinert_csv)
-        self.pushButton_reinert_ca.clicked.connect(self.show_reinert_ca)
-        self.pushButton_reinert_dendro.clicked.connect(self.show_reinert_dendrogram)
-        self.treeWidget_reinert.itemClicked.connect(self.reinert_class_selected)
         self.pushButton_bertopic_run.clicked.connect(self.run_bertopic)
-        self.pushButton_bertopic_chart.clicked.connect(self.show_bertopic_chart)
-        self.pushButton_bertopic_csv.clicked.connect(self.export_bertopic_csv)
-        self.pushButton_bertopic_dist.clicked.connect(self.show_bertopic_distribution)
-        self.pushButton_sim_popout.clicked.connect(self.popout_similarity)
-        self.pushButton_ca_popout.clicked.connect(self.popout_ca)
-        self.pushButton_reinert_dendro_popout.clicked.connect(self.popout_reinert_dendrogram)
-        self.pushButton_reinert_ca_popout.clicked.connect(self.popout_reinert_ca)
-        self.pushButton_bertopic_chart_popout.clicked.connect(self.popout_topics_chart)
-        self.pushButton_bertopic_dist_popout.clicked.connect(self.popout_topics_distribution)
+        self.pushButton_sim_window.clicked.connect(self.popout_similarity)
+        self.pushButton_ca_window.clicked.connect(self.popout_ca)
+        self.pushButton_reinert_window.clicked.connect(self._popout_reinert_view)
+        self.pushButton_bertopic_window.clicked.connect(self._popout_bertopic_view)
+        self.treeWidget_reinert.itemClicked.connect(self.reinert_class_selected)
         self.pushButton_info.clicked.connect(self.analysis_information)
-        self.pushButton_info_2.clicked.connect(self.analysis_information)
-        self.pushButton_info_3.clicked.connect(self.analysis_information)
-        self.pushButton_info_4.clicked.connect(self.analysis_information)
+        for key in ANALYSIS_TABS:
+            getattr(self, f"pushButton_help_{key}").clicked.connect(self.analysis_information)
+
+    def _fill_export_lists(self):
+        """ Export list of each tab, next to its export icon (as in Code Retrieval):
+        choosing an option exports it, then the list goes back to blank. """
+
+        options = {
+            "stats": [
+                ("html", _("Statistics report (HTML)"), self.export_descstats_html),
+                ("odt", _("Statistics report (ODT)"), self.export_descstats_odt),
+                ("csv", _("Frequencies (CSV)"), self.export_descstats_csv),
+                ("spec_csv", _("Specificities (CSV)"), self.export_specificites_csv),
+                ("spec_html", _("Specificities report (HTML)"), self.export_specificites_html)],
+            "sim": [
+                ("png", _("Similarity graph (PNG)"), self.export_similarity_png)],
+            "ca": [
+                ("png", _("Factor map (PNG)"), self.export_ca_png),
+                ("csv", _("Coordinates (CSV)"), self.export_ca_csv)],
+            "reinert": [
+                ("csv", _("Classification (CSV)"), self.export_reinert_csv)],
+            "bertopic": [
+                ("csv", _("Topics (CSV)"), self.export_bertopic_csv)],
+        }
+        self._export_functions = {}
+        for key, entries in options.items():
+            combo = getattr(self, f"comboBox_{key}_export")
+            combo.addItem("", "")
+            for option, text, function in entries:
+                combo.addItem(text, option)
+                self._export_functions[(key, option)] = function
+            combo.currentIndexChanged.connect(lambda _index, tab=key: self._export_option_selected(tab))
+
+    def _export_option_selected(self, key: str):
+        combo = getattr(self, f"comboBox_{key}_export")
+        option = combo.currentData()
+        if not option:
+            return
+        combo.blockSignals(True)
+        combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+        self._export_functions[(key, option)]()
 
     def analysis_information(self):
         ui = DialogInformation(self.app, _("Text analysis"), lexicometry_information)
@@ -350,6 +358,18 @@ class DialogTextStats(QtWidgets.QDialog):
             return
         self._popout(plot_topic_sizes(self.bertopic_result), _("Topics") + ": " + _("topic sizes"))
 
+    def _popout_reinert_view(self):
+        if self.tabWidget_reinert_views.currentWidget() is self.page_reinert_map:
+            self.popout_reinert_ca()
+        else:
+            self.popout_reinert_dendrogram()
+
+    def _popout_bertopic_view(self):
+        if self.tabWidget_bertopic_views.currentWidget() is self.page_bertopic_distribution:
+            self.popout_topics_distribution()
+        else:
+            self.popout_topics_chart()
+
     def popout_topics_distribution(self):
         if self.bertopic_result is None:
             self.run_bertopic()
@@ -358,23 +378,6 @@ class DialogTextStats(QtWidgets.QDialog):
         modalities, topic_ids, counts = self.bertopic_distribution
         self._popout(plot_topic_distribution(modalities, topic_ids, counts),
                       _("Topics") + ": " + _("topic distribution"))
-
-    def _icon_only_buttons(self):
-        """Icon-only buttons (as in Reports > Code Retrieval): the text label of
-        each button moves to its tooltip, so the rows stay compact with larger
-        fonts. """
-
-        for button in self.findChildren(QtWidgets.QPushButton):
-            label = button.text()
-            if not label:
-                continue
-            tooltip = button.toolTip()
-            if tooltip and label.lower() not in tooltip.lower():
-                tooltip = f"{label} - {tooltip}"
-            elif not tooltip:
-                tooltip = label
-            button.setToolTip(tooltip)
-            button.setText("")
 
     # --- Selection (same helpers as the other Reports dialogs) ---
 
@@ -809,7 +812,7 @@ class DialogTextStats(QtWidgets.QDialog):
         time because the Figure shown in a DialogFigure cannot be saved once its
         Qt canvas has been closed/deleted. """
 
-        table = self.get_lexical_table(min_freq=self.spinBox_graph_min_freq.value())
+        table = self.get_lexical_table(min_freq=self.spinBox_ca_min_freq.value())
         if table is None:
             return None
         variable = self.comboBox_ca_variable.currentData()
@@ -829,7 +832,7 @@ class DialogTextStats(QtWidgets.QDialog):
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
             return None
-        self.ca_params = {"min_freq": self.spinBox_graph_min_freq.value(), "variable": variable}
+        self.ca_params = {"min_freq": self.spinBox_ca_min_freq.value(), "variable": variable}
         return result, figure
 
     def run_ca(self):
@@ -860,7 +863,7 @@ class DialogTextStats(QtWidgets.QDialog):
 
     def export_ca_csv(self):
         # recompute when the screen options changed since the last run
-        current_params = {"min_freq": self.spinBox_graph_min_freq.value(),
+        current_params = {"min_freq": self.spinBox_ca_min_freq.value(),
                           "variable": self.comboBox_ca_variable.currentData()}
         if self.ca_result is None or self.ca_params != current_params:
             computed = self._compute_ca()
@@ -1136,6 +1139,18 @@ class DialogTextStats(QtWidgets.QDialog):
                 self._fit_table(self.tableWidget_bertopic_dist)
         msg = "BERTopic: " + str(result["n_topics"]) + " " + _("topics") + " (" + model_name + ")"
         self.parent_textEdit.append(msg)
+        # refresh the charts so they show this run, not a previous one
+        self.show_bertopic_chart()
+        self._show_distribution_hint()
+        if self.bertopic_distribution is not None:
+            self.show_bertopic_distribution()
+
+    def _show_distribution_hint(self):
+        """ A line of guidance instead of an empty table and chart. """
+
+        has_values = bool(self.bertopic_distribution and self.bertopic_distribution[0])
+        self.splitter_bertopic_dist.setVisible(has_values)
+        self.label_bertopic_dist_hint.setVisible(not has_values)
 
     def show_bertopic_chart(self):
         """ Bar chart of the topic sizes in a non-blocking matplotlib window. """
