@@ -626,10 +626,39 @@
        <bool>true</bool>
       </property>
      </widget>
+     <widget class="QToolButton" name="pushButton_open_browser">
+      <property name="geometry">
+       <rect>
+        <x>1311</x>
+        <y>4</y>
+        <width>76</width>
+        <height>76</height>
+       </rect>
+      </property>
+      <property name="toolTip">
+       <string>Open the current chart in the default web browser</string>
+      </property>
+      <property name="text">
+       <string>Open in
+browser</string>
+      </property>
+      <property name="iconSize">
+       <size>
+        <width>28</width>
+        <height>28</height>
+       </size>
+      </property>
+      <property name="toolButtonStyle">
+       <enum>Qt::ToolButtonStyle::ToolButtonTextUnderIcon</enum>
+      </property>
+      <property name="autoRaise">
+       <bool>true</bool>
+      </property>
+     </widget>
      <widget class="Line" name="line_ribbon_4">
       <property name="geometry">
        <rect>
-        <x>1310</x>
+        <x>1390</x>
         <y>6</y>
         <width>12</width>
         <height>92</height>
@@ -642,7 +671,7 @@
      <widget class="QToolButton" name="pushButton_export_png">
       <property name="geometry">
        <rect>
-        <x>1325</x>
+        <x>1405</x>
         <y>4</y>
         <width>70</width>
         <height>24</height>
@@ -670,14 +699,14 @@
      <widget class="QToolButton" name="pushButton_export_html">
       <property name="geometry">
        <rect>
-        <x>1325</x>
+        <x>1405</x>
         <y>30</y>
         <width>80</width>
         <height>24</height>
        </rect>
       </property>
       <property name="toolTip">
-       <string>Export the current chart as an HTML file</string>
+       <string>Export the current chart as an interactive HTML file. Not for word clouds.</string>
       </property>
       <property name="text">
        <string>HTML</string>
@@ -695,20 +724,20 @@
        <bool>true</bool>
       </property>
      </widget>
-     <widget class="QToolButton" name="pushButton_open_browser">
+     <widget class="QToolButton" name="pushButton_export_excel">
       <property name="geometry">
        <rect>
-        <x>1325</x>
+        <x>1405</x>
         <y>56</y>
-        <width>161</width>
+        <width>74</width>
         <height>24</height>
        </rect>
       </property>
       <property name="toolTip">
-       <string>Open the current chart in the default web browser</string>
+       <string>Export the data of the current chart as an Excel file, to build your own charts</string>
       </property>
       <property name="text">
-       <string>Open in browser</string>
+       <string>Excel</string>
       </property>
       <property name="iconSize">
        <size>
@@ -726,9 +755,9 @@
      <widget class="QLabel" name="label_group_export">
       <property name="geometry">
        <rect>
-        <x>1325</x>
+        <x>1405</x>
         <y>82</y>
-        <width>161</width>
+        <width>80</width>
         <height>18</height>
        </rect>
       </property>
@@ -1057,9 +1086,10 @@
   <tabstop>checkBox_grayscale</tabstop>
   <tabstop>checkBox_hide_title</tabstop>
   <tabstop>pushButton_preview</tabstop>
+  <tabstop>pushButton_open_browser</tabstop>
   <tabstop>pushButton_export_png</tabstop>
   <tabstop>pushButton_export_html</tabstop>
-  <tabstop>pushButton_open_browser</tabstop>
+  <tabstop>pushButton_export_excel</tabstop>
   <tabstop>comboBox_wordcloud_background</tabstop>
   <tabstop>comboBox_wordcloud_foreground</tabstop>
   <tabstop>checkBox_reverse_range</tabstop>

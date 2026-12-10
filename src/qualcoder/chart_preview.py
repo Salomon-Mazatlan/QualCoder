@@ -21,6 +21,7 @@ https://qualcoder.org/
 
 Static drawing of the plotly figures of the Charts report with matplotlib, for the preview
 inside QualCoder and the PNG export. The interactive figure stays with plotly, in the web browser.
+Also the data behind a figure as tables, for the spreadsheet export.
 """
 
 import html
@@ -81,7 +82,8 @@ def image_figure(image_path, width=9.0, height=6.0):
     from matplotlib import image as mimage
     figure = Figure(figsize=(width, height), dpi=100, layout="constrained")
     ax = figure.add_subplot()
-    ax.imshow(mimage.imread(image_path))
+    # The grey map only applies to a picture without colour channels
+    ax.imshow(mimage.imread(image_path), cmap="gray", vmin=0, vmax=1)
     ax.set_axis_off()
     return figure
 
@@ -764,3 +766,163 @@ def _draw_sankey(figure, plotly_figure, traces):
     ax.set_xlim(-0.01, 1.01)
     ax.set_ylim(-0.02, 1.02)
     ax.set_axis_off()
+
+
+# --- data of a figure as tables ---
+
+def figure_tables(plotly_figure):
+    """Data behind a figure of the Charts report, as tables for a spreadsheet.
+
+    Returns:
+        list of (sheet name, headers, rows). "Data" has one row per value. Charts that cross two sets of names,
+        e.g. codes by files, add "Matrix" with one set in rows and the other in columns. Empty when the
+        figure has no table here, e.g. the coding history.
+    """
+
+    traces = list(plotly_figure.data)
+    if not traces:
+        return []
+    readers = {"bar": _bar_tables, "pie": _pie_tables, "histogram": _histogram_tables, "heatmap": _heatmap_tables,
+               "scatter": _bubble_tables, "scatterpolar": _radar_tables, "sunburst": _hierarchy_tables,
+               "treemap": _hierarchy_tables, "icicle": _hierarchy_tables, "sankey": _sankey_tables}
+    reader = readers.get(traces[0].type)
+    return reader(plotly_figure, traces) if reader is not None else []
+
+
+def _whole(value):
+    """A number without decimals as an integer and the others with two decimals, for clean cells."""
+
+    value = float(value)
+    return int(value) if value.is_integer() else round(value, 2)
+
+
+def _unique_headers(headers):
+    """Headers with a number added to a repeated name, e.g. Codes and Codes 2."""
+
+    counts = {}
+    unique = []
+    for header in headers:
+        counts[header] = counts.get(header, 0) + 1
+        unique.append(header if counts[header] == 1 else f"{header} {counts[header]}")
+    return unique
+
+
+def _own_colours(colours, count):
+    """Colours of the marks as text, or None when the trace does not give one to each mark."""
+
+    if not _is_sequence(colours) or len(colours) < count:
+        return None
+    return [str(colour) for colour in colours][:count]
+
+
+def _named_values_table(name_header, value_header, names, values, colours):
+    headers = [name_header, value_header]
+    rows = [[name, _whole(value)] for name, value in zip(names, values)]
+    if colours is not None:
+        headers.append(_("Colour"))
+        for row, colour in zip(rows, colours):
+            row.append(colour)
+    return ("Data", headers, rows)
+
+
+def _crossed_tables(row_header, column_header, value_header, row_names, column_names, values):
+    """Long and wide tables of values keyed by (row name, column name)."""
+
+    long_rows = [[row, column, _whole(values[(row, column)])] for row in row_names for column in column_names
+                 if (row, column) in values]
+    wide_rows = [[row] + [_whole(values.get((row, column), 0)) for column in column_names] for row in row_names]
+    return [("Data", _unique_headers([row_header, column_header, value_header]), long_rows),
+            ("Matrix", [row_header] + list(column_names), wide_rows)]
+
+
+def _bar_tables(plotly_figure, traces):
+    layout = plotly_figure.layout
+    horizontal = traces[0].orientation == "h"
+    name_header = _axis_title(layout.yaxis if horizontal else layout.xaxis) or _("Name")
+    value_header = _axis_title(layout.xaxis if horizontal else layout.yaxis) or _("Value")
+    if len(traces) == 1 and not traces[0].name:
+        trace = traces[0]
+        names = _strings(trace.y if horizontal else trace.x)
+        return [_named_values_table(name_header, value_header, names, _numbers(trace.x if horizontal else trace.y),
+                                    _own_colours(trace.marker.color, len(names)))]
+    # Stacked bars: the bars are the rows, the stacked series are the columns
+    values = {}
+    bars = []
+    for trace in traces:
+        names = _strings(trace.y if horizontal else trace.x)
+        bars += names
+        for name, value in zip(names, _numbers(trace.x if horizontal else trace.y)):
+            values[(name, str(trace.name))] = values.get((name, str(trace.name)), 0) + value
+    series_header = _plain_text(layout.legend.title.text) or _("Series")
+    return _crossed_tables(name_header, series_header, value_header, _ordered_unique(bars),
+                           _ordered_unique(str(trace.name) for trace in traces), values)
+
+
+def _pie_tables(plotly_figure, traces):
+    trace = traces[0]
+    names = _strings(trace.labels)
+    values = _numbers(trace.values)
+    table = _named_values_table(_("Code"), _("Value"), names, values, _own_colours(trace.marker.colors, len(names)))
+    total = sum(values)
+    table[1].insert(2, _("Percent"))
+    for row, value in zip(table[2], values):
+        row.insert(2, round(100 * value / total, 2) if total else 0)
+    return [table]
+
+
+def _histogram_tables(plotly_figure, traces):
+    header = _axis_title(plotly_figure.layout.xaxis) or _("Value")
+    return [("Data", [header], [[_whole(value)] for value in _numbers(traces[0].x)])]
+
+
+def _heatmap_tables(plotly_figure, traces):
+    trace = traces[0]
+    layout = plotly_figure.layout
+    rows, columns = _strings(trace.y), _strings(trace.x)
+    cells = np.array(trace.z, dtype=float)
+    values = {(row, column): cells[i][j] for i, row in enumerate(rows) for j, column in enumerate(columns)}
+    colour_bar = layout.coloraxis.colorbar.title.text if layout.coloraxis is not None else None
+    return _crossed_tables(_axis_title(layout.yaxis) or _("Code"), _axis_title(layout.xaxis) or _("Name"),
+                           _plain_text(colour_bar) or _("Count"), rows, columns, values)
+
+
+def _bubble_tables(plotly_figure, traces):
+    trace = traces[0]
+    if not _is_sequence(trace.marker.size):
+        return []
+    layout = plotly_figure.layout
+    rows, columns = _strings(trace.y), _strings(trace.x)
+    values = dict(zip(zip(rows, columns), _numbers(trace.marker.size)))
+    texts = _strings(trace.customdata) if trace.customdata is not None else []
+    value_header = _("Percent") if texts and texts[0].endswith("%") else _("Count")
+    return _crossed_tables(_axis_title(layout.yaxis) or _("Code"), _axis_title(layout.xaxis) or _("Name"),
+                           value_header, _ordered_unique(rows), _axis_categories(layout.xaxis, columns), values)
+
+
+def _radar_tables(plotly_figure, traces):
+    trace = traces[0]
+    names, values = _strings(trace.theta), _numbers(trace.r)
+    if len(names) > 1 and names[0] == names[-1]:
+        # The last point repeats the first one to close the outline
+        names, values = names[:-1], values[:-1]
+    return [_named_values_table(_("Code"), _plain_text(trace.name) or _("Count"), names, values,
+                                _own_colours(trace.marker.color, len(names)))]
+
+
+def _hierarchy_tables(plotly_figure, traces):
+    trace = traces[0]
+    names = _strings(trace.labels)
+    table = _named_values_table(_("Name"), _("Value"), names, _numbers(trace.values),
+                                _own_colours(trace.marker.colors, len(names)))
+    table[1].insert(1, _("Parent"))
+    for row, parent in zip(table[2], _strings(trace.parents)):
+        row.insert(1, parent)
+    return [table]
+
+
+def _sankey_tables(plotly_figure, traces):
+    trace = traces[0]
+    labels = _strings(trace.node.label)
+    rows = [[labels[int(source)], labels[int(target)], _whole(value)] for source, target, value
+            in zip(trace.link.source, trace.link.target, trace.link.value)]
+    return [("Data", [_("Source"), _("Target"), _("Value")], rows)]

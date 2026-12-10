@@ -1,20 +1,28 @@
 """Tests for the Charts report: static drawing of the preview, export names and the relation rules of the matrix."""
 
+import base64
 import builtins
 from itertools import product
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 builtins._ = getattr(builtins, '_', lambda value: value)
 
 from matplotlib.figure import Figure
+import openpyxl
+from PIL import Image
 import plotly.express as px
 import plotly.graph_objects as go
 from PyQt6 import QtWidgets
 
-from qualcoder.chart_preview import matplotlib_figure, preferred_size
+from qualcoder.chart_preview import figure_tables, image_figure, matplotlib_figure, preferred_size
+from qualcoder.GUI.base64_droidsansmono_helper import DroidSansMono
 from qualcoder.report_relations import code_relation_type, DialogReportRelations
+from qualcoder.simple_wordcloud import Wordcloud
 from qualcoder.view_charts import ViewCharts
 
 NAMES = ["Joy", "Fear", "Home"]
@@ -96,6 +104,87 @@ class TestChartPreview(TestCase):
         self.assertTrue(all(height > 0 for height in heights))
 
 
+class TestChartDataTables(TestCase):
+
+    def test_every_chart_with_values_gives_a_data_table(self):
+        for name, plotly_figure in sample_figures().items():
+            with self.subTest(chart=name):
+                tables = figure_tables(plotly_figure)
+                if name == "history":
+                    self.assertEqual([], tables)
+                    continue
+                sheet, headers, rows = tables[0]
+                self.assertEqual("Data", sheet)
+                self.assertTrue(rows)
+                self.assertTrue(all(len(row) == len(headers) for row in rows))
+
+    def test_bars_give_names_and_values(self):
+        figure = px.bar(x=COUNTS, y=NAMES, orientation="h", labels={"x": "Count", "y": "Code names"})
+        figure.update_traces(marker=dict(color=["#F2A200", "#81BEF7", "#9FF781"]))
+        self.assertEqual([("Data", ["Code names", "Count", "Colour"],
+                           [["Joy", 5, "#F2A200"], ["Fear", 3, "#81BEF7"], ["Home", 2, "#9FF781"]])],
+                         figure_tables(figure))
+
+    def test_stacked_bars_give_a_long_table_and_a_matrix(self):
+        figure = px.bar(x=["File 1", "File 1", "File 2"], y=COUNTS, color=["Joy", "Fear", "Joy"],
+                        labels={"x": "Files", "y": "Counts", "color": "Codes"})
+        data, matrix = figure_tables(figure)
+        self.assertEqual(("Data", ["Files", "Codes", "Counts"]), data[:2])
+        self.assertCountEqual([["File 1", "Joy", 5], ["File 1", "Fear", 3], ["File 2", "Joy", 2]], data[2])
+        self.assertEqual(("Matrix", ["Files", "Joy", "Fear"], [["File 1", 5, 3], ["File 2", 2, 0]]), matrix)
+
+    def test_pie_adds_the_percent_of_each_code(self):
+        table = figure_tables(px.pie(values=COUNTS, names=NAMES))[0]
+        self.assertEqual(["Code", "Value", "Percent"], table[1])
+        self.assertEqual([["Joy", 5, 50], ["Fear", 3, 30], ["Home", 2, 20]], table[2])
+
+    def test_radar_leaves_out_the_point_that_closes_the_outline(self):
+        table = figure_tables(sample_figures()["radar"])[0]
+        self.assertEqual([["Joy", 5], ["Fear", 3], ["Home", 2]], table[2])
+
+    def test_heatmap_of_codes_by_codes_names_both_columns(self):
+        figure = px.imshow([[0, 2], [2, 0]], x=["Joy", "Fear"], y=["Joy", "Fear"],
+                           labels=dict(x="Codes", y="Codes", color="Count"))
+        data, matrix = figure_tables(figure)
+        self.assertEqual(["Codes", "Codes 2", "Count"], data[1])
+        self.assertIn(["Joy", "Fear", 2], data[2])
+        self.assertEqual(("Matrix", ["Codes", "Joy", "Fear"], [["Joy", 0, 2], ["Fear", 2, 0]]), matrix)
+
+    def test_bubble_matrix_keeps_empty_cells_as_zero_in_the_matrix(self):
+        data, matrix = figure_tables(sample_figures()["matrix"])
+        self.assertEqual(3, len(data[2]))
+        self.assertEqual([["Joy", 20, 12], ["Fear", 16, 0]], matrix[2])
+
+    def test_hierarchy_and_sankey_keep_their_links(self):
+        hierarchy = figure_tables(sample_figures()["sunburst"])[0]
+        self.assertEqual(["Name", "Parent", "Value"], hierarchy[1])
+        self.assertIn(["Joy", "Emotions", 5], hierarchy[2])
+        sankey = figure_tables(sample_figures()["sankey"])[0]
+        self.assertEqual([["Joy", "Case 1", 4], ["Joy", "Case 2", 1], ["Fear", "Case 1", 3]], sankey[2])
+
+    def test_word_cloud_keeps_the_words_it_shows_with_their_counts(self):
+        with TemporaryDirectory() as temp:
+            home = Path(temp)
+            (home / ".qualcoder").mkdir()
+            (home / ".qualcoder" / "DroidSansMono.ttf").write_bytes(base64.decodebytes(DroidSansMono))
+            picture = home / "cloud.png"
+            with patch.dict(os.environ, {"HOME": temp, "USERPROFILE": temp}), \
+                    patch("qualcoder.simple_wordcloud.webbrowser.open") as browser:
+                cloud = Wordcloud(None, "", width=200, height=150, frequencies={"Fear": 2, "Joy": 5},
+                                  save_filepath=str(picture), open_in_browser=False)
+            self.assertEqual([("Joy", 5), ("Fear", 2)], cloud.shown_words)
+            self.assertTrue(picture.exists())
+            browser.assert_not_called()
+
+    def test_grey_picture_is_drawn_in_greys(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "cloud.png"
+            Image.new("L", (40, 30), 0).save(path)
+            figure = image_figure(path)
+        self.assertEqual("gray", figure.axes[0].images[0].get_cmap().name)
+        self.assertEqual((0, 1), figure.axes[0].images[0].get_clim())
+
+
 class TestChartNamesAndRelations(TestCase):
 
     @classmethod
@@ -116,6 +205,29 @@ class TestChartNamesAndRelations(TestCase):
                     ("attr_num", "Age"): "Histogram_attribute"}
         for (chart, data), name in expected.items():
             self.assertEqual(name, ViewCharts._chart_export_name(chart, data))
+
+    def test_data_export_writes_the_tables_and_the_description_of_the_chart(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "data.xlsx"
+            app = SimpleNamespace(project_name="project.qda")
+            tables = [("Data", ["Code", "Count"], [["Joy", 5], ["Bell\x07", 2]]),
+                      ("Matrix", ["Codes", "File 1"], [["Joy", 5]])]
+            info = [["Chart", "Bar - Code frequency"], ["Selection", "Coders: all"]]
+            charts = SimpleNamespace(app=app, current_chart_name="Bar_chart_code_count", current_chart_info=info,
+                                     _chart_data_tables=lambda: tables,
+                                     _spreadsheet_value=ViewCharts._spreadsheet_value)
+            with patch("qualcoder.view_charts.select_file_to_save", return_value=str(path)) as dialog, \
+                    patch("qualcoder.view_charts.Message"):
+                ViewCharts.export_excel(charts)
+            self.assertEqual("Bar_chart_code_count.xlsx", dialog.call_args.args[1])
+            workbook = openpyxl.load_workbook(path)
+            self.assertEqual(["Data", "Matrix", "Info"], workbook.sheetnames)
+            self.assertEqual([("Code", "Count"), ("Joy", 5), ("Bell", 2)], list(workbook["Data"].values))
+            self.assertTrue(workbook["Data"]["A1"].font.bold)
+            info = dict(workbook["Info"].values)
+            self.assertEqual("Bar - Code frequency", info["Chart"])
+            self.assertEqual("project.qda", info["Project"])
+            self.assertIn("Exported", info)
 
     def test_matrix_relations_follow_the_code_relations_report(self):
         report = SimpleNamespace(_source_text=lambda fid, pos0, pos1: "",

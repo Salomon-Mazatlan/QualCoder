@@ -20,10 +20,12 @@ https://qualcoder.wordpress.com/
 https://qualcoder.org/
 """
 
-import base64
 from collections import Counter
 from copy import copy, deepcopy
+import csv
+import datetime
 import html as html_module
+import io
 import json
 import logging
 from pathlib import Path
@@ -31,6 +33,10 @@ import re
 import tempfile  # Create a temporary file
 import webbrowser
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Font
+from openpyxl.utils import get_column_letter
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -40,7 +46,7 @@ from PyQt6.QtWidgets import QDialog
 from PyQt6.QtGui import QIcon
 import shutil
 
-from .chart_preview import image_figure, matplotlib_figure, preferred_size
+from .chart_preview import figure_tables, image_figure, matplotlib_figure, preferred_size
 from .GUI.ui_dialog_charts import Ui_DialogCharts
 from .helpers import Message, select_file_to_open, select_file_to_save
 from .report_attributes import DialogSelectAttributeParameters
@@ -70,6 +76,8 @@ class ViewCharts(QDialog):
         self.stopwords_filepath = None
         self.current_fig = None  # Plotly figure shown in the preview, used by the export buttons
         self.current_wordcloud_png = None  # Word cloud image shown in the preview
+        self.current_wordcloud_words = []  # (word, count) of the word cloud shown in the preview
+        self.current_chart_info = []  # (label, text) rows that describe the chart shown, for the data export
         self.current_chart_name = "Chart"  # Suggested file name for the exports
         self.current_data_csv = None  # Dataset of the coding history, offered in the browser view
         self.current_data_kpis = []  # (label, value) summary cards for the browser view
@@ -226,6 +234,8 @@ class ViewCharts(QDialog):
         self.ui.pushButton_export_png.pressed.connect(self.export_png)
         self.ui.pushButton_export_html.setIcon(qta.icon('mdi6.export'))
         self.ui.pushButton_export_html.pressed.connect(self.export_html_file)
+        self.ui.pushButton_export_excel.setIcon(qta.icon('mdi6.file-excel-outline'))
+        self.ui.pushButton_export_excel.pressed.connect(self.export_excel)
         self.ui.pushButton_open_browser.setIcon(qta.icon('mdi6.open-in-new'))
         self.ui.pushButton_open_browser.pressed.connect(self.open_in_browser)
         self.set_export_buttons_enabled(False)
@@ -461,12 +471,14 @@ class ViewCharts(QDialog):
                 if png_path is None:
                     self.show_preview_message(_("No coded text found for the current selection."))
                 else:
+                    self.current_chart_info = self._describe_chart(self.owner_and_subtitle_helper()[1])
                     self.display_wordcloud(png_path)
             else:
                 fig = self.build_current_figure(chart, data)
                 if fig is None:
                     self.show_preview_message(_("No data to display for the current selection."))
                 else:
+                    self.current_chart_info = self._describe_chart(fig.layout.title.text)
                     if self.ui.checkBox_grayscale.isChecked():
                         fig = self._grayscale_figure(fig)
                     self.display_figure(self._apply_title_style(fig))
@@ -629,10 +641,12 @@ class ViewCharts(QDialog):
         self.set_export_buttons_enabled(False)
 
     def set_export_buttons_enabled(self, enabled):
-        """ Export and browser buttons only work with a rendered chart. """
+        """ Export and browser buttons only work with a chart in the preview. A word cloud is an image,
+        so it has no interactive html file. """
 
         self.ui.pushButton_export_png.setEnabled(enabled)
-        self.ui.pushButton_export_html.setEnabled(enabled)
+        self.ui.pushButton_export_html.setEnabled(enabled and self.current_fig is not None)
+        self.ui.pushButton_export_excel.setEnabled(enabled)
         self.ui.pushButton_open_browser.setEnabled(enabled)
 
     def export_png(self):
@@ -658,26 +672,87 @@ class ViewCharts(QDialog):
         Message(self.app, _("Chart exported"), file_path).exec()
 
     def export_html_file(self):
-        """ Export the chart of the preview as an html file, interactive for plotly charts. """
+        """ Export the chart of the preview as an interactive html file. Not for word clouds, which are images. """
 
-        if self.current_fig is None and self.current_wordcloud_png is None:
+        if self.current_fig is None:
             return
         file_path = select_file_to_save(self.app, f"{self.current_chart_name}.html")
         if not file_path:
             return
         try:
-            if self.current_wordcloud_png is not None:
-                encoded = base64.b64encode(Path(self.current_wordcloud_png).read_bytes()).decode('ascii')
-                html = ("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>"
-                        f"<img src=\"data:image/png;base64,{encoded}\"></body></html>")
-                Path(file_path).write_text(html, encoding='utf-8')
-            else:
-                self.current_fig.write_html(file_path)
+            self.current_fig.write_html(file_path)
         except OSError as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
             return
         Message(self.app, _("Chart exported"), file_path).exec()
+
+    def export_excel(self):
+        """ Export the data of the chart of the preview as a spreadsheet, to build other charts from it. """
+
+        tables = self._chart_data_tables()
+        if not tables:
+            return
+        file_path = select_file_to_save(self.app, f"{self.current_chart_name}.xlsx")
+        if not file_path:
+            return
+        exported = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        info = self.current_chart_info + [[_("Project"), self.app.project_name], [_("Exported"), exported]]
+        workbook = openpyxl.Workbook()
+        workbook.remove(workbook.active)
+        for sheet_name, headers, rows in tables + [("Info", [], info)]:
+            sheet = workbook.create_sheet(sheet_name)
+            if headers:
+                sheet.append([self._spreadsheet_value(header) for header in headers])
+                for cell in sheet[1]:
+                    cell.font = Font(bold=True)
+                sheet.freeze_panes = "A2"
+            for row in rows:
+                sheet.append([self._spreadsheet_value(value) for value in row])
+            for index, column in enumerate(sheet.columns, 1):
+                longest = max((len(str(cell.value)) for cell in column[:200] if cell.value is not None), default=0)
+                sheet.column_dimensions[get_column_letter(index)].width = min(max(longest + 2, 8), 60)
+        try:
+            workbook.save(file_path)
+        except OSError as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return
+        Message(self.app, _("Chart data exported"), file_path).exec()
+
+    @staticmethod
+    def _spreadsheet_value(value):
+        """ Text without the control characters that a spreadsheet cell refuses. Other values as they are. """
+
+        return ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value
+
+    def _chart_data_tables(self):
+        """ Data of the chart of the preview as (sheet name, headers, rows) tables. Empty when nothing is shown. """
+
+        if self.current_wordcloud_png is not None:
+            return [("Data", [_("Word"), _("Count")], [list(pair) for pair in self.current_wordcloud_words])]
+        if self.current_fig is None:
+            return []
+        if self.current_data_csv is None:
+            return figure_tables(self.current_fig)
+        # Coding history: the table offered in the browser view, with dates as dates
+        rows = list(csv.reader(io.StringIO(self.current_data_csv)))
+        for row in rows[1:]:
+            try:
+                row[0] = datetime.datetime.fromisoformat(row[0])
+            except ValueError:
+                pass
+        return [("Data", rows[0], rows[1:])]
+
+    def _describe_chart(self, title):
+        """ Rows that tell which chart and selection the exported data belongs to.
+        Args:
+            title : String chart title as built for plotly, the selection follows its first line break """
+
+        plain = html_module.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "\n", title or "")))
+        title_line, _separator, selection = plain.partition("\n")
+        chart = f"{self.ui.comboBox_chart_type.currentText()} - {self.ui.comboBox_chart_data.currentText()}"
+        return [[_("Chart"), chart], [_("Title"), title_line.strip()], [_("Selection"), " ".join(selection.split())]]
 
     def open_in_browser(self):
         """ Open the chart of the preview in the default web browser, interactive for plotly charts. """
@@ -1233,10 +1308,11 @@ function downloadCsv() {{
         mask = self._wordcloud_mask(self.ui.comboBox_wordcloud_shape.currentData(), width, height)
         self._preview_counter += 1
         filepath = str(Path(self.temp_folder.name) / f"wordcloud_{self._preview_counter}.png")
-        Wordcloud(self.app, text, width=width, height=height, max_words=max_words, background_color=background,
-                  text_color=foreground, reverse_colors=reverse_colors, ngrams=ngrams,
-                  stopwords_filepath2=stopwords_path, save_filepath=filepath, open_in_browser=False,
-                  mask=mask, frequencies=frequencies, color_map=color_map)
+        cloud = Wordcloud(self.app, text, width=width, height=height, max_words=max_words,
+                          background_color=background, text_color=foreground, reverse_colors=reverse_colors,
+                          ngrams=ngrams, stopwords_filepath2=stopwords_path, save_filepath=filepath,
+                          open_in_browser=False, mask=mask, frequencies=frequencies, color_map=color_map)
+        self.current_wordcloud_words = cloud.shown_words
         if not Path(filepath).exists():
             return None
         if self.ui.checkBox_grayscale.isChecked():

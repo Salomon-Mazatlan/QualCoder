@@ -202,6 +202,8 @@ class Wordcloud:
 
         # Generate image from frequencies
         wc.generate_from_frequencies(freq)
+        # Words placed in the image with their counts, most frequent first
+        self.shown_words = [(placed[0][0], freq[placed[0][0]]) for placed in wc.layout_]
         # Guardar la imagen en la ruta seleccionada. Save the image to the selected path
         if save_filepath:
             wc.to_file(save_filepath)
