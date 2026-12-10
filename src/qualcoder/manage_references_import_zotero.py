@@ -25,12 +25,12 @@ https://qualcoder.org/
 # local HTTP API (read-only, no authentication). Imports references and optionally their PDF
 # attachments, linking them to their reference.
 
-import datetime
 import json
 import logging
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import urllib.request
 
@@ -40,6 +40,7 @@ from rispy import TAG_KEY_MAPPING
 
 from .helpers import Message
 from .manage_references_import import import_progress_dialog
+from .ris import create_reference_file_attributes
 
 logger = logging.getLogger(__name__)
 
@@ -106,14 +107,24 @@ class ZoteroImport:
 
     def _fetch_collections(self):
         """
-        List of collections as (key, name).
+        List of collections as (key, name, parent key), paginated.
         """
-        cols = self._get("/collections?format=json&limit=100")
         out = []
-        if cols:
+        start = 0
+        limit = 100
+        while True:
+            cols = self._get(f"/collections?format=json&limit={limit}&start={start}")
+            if not cols:
+                break
             for c in cols:
                 d = c.get("data", {})
-                out.append((c.get("key", d.get("key", "")), d.get("name", "")))
+                out.append((c.get("key", d.get("key", "")), d.get("name") or "",
+                            d.get("parentCollection") or ""))
+            if len(cols) < limit:
+                break
+            start += limit
+            if start > 10000:  # Safety cap.
+                break
         return out
 
     def _fetch_top_items(self, collection_key=None, progress_cb=None):
@@ -249,40 +260,25 @@ class ZoteroImport:
             tags.append(("KW", "; ".join(kw)))
         return tags
 
-    def _insert_reference(self, item, risid, commit=True):
+    def _reference_rows(self, item, risid):
         """
-        Inserts the ris rows for one reference; commit=False defers the commit for fast batch
-        inserts.
+        The ris table rows (risid, tag, longtag, value) of one reference.
         """
-        data = item.get("data", {})
-        cur = self.app.conn.cursor()
-        for tag, value in self._item_to_ris_tags(data):
+        rows = []
+        for tag, value in self._item_to_ris_tags(item.get("data", {})):
             if value is None or str(value) == "":
                 continue
-            longtag = TAG_KEY_MAPPING.get(tag, tag.lower())
-            cur.execute("insert into ris (risid, tag, longtag, value) values (?,?,?,?)",
-                        [risid, tag, longtag, str(value)])
-        if commit:
-            self.app.conn.commit()
-        self._emit_project_table_changes(['ris'])
+            rows.append((risid, tag, TAG_KEY_MAPPING.get(tag, tag.lower()), str(value)))
+        return rows
 
     def _ensure_ref_attributes(self):
         """
-        Creates the Ref_* attribute types if missing (as ris.RisImport.create_file_attributes).
+        Creates the Ref_* attributes and their empty value for each file, where missing.
         """
-        now_date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cur = self.app.conn.cursor()
-        ref_vars = {'Ref_Authors': 'character', 'Ref_Title': 'character', 'Ref_Type': 'character',
-                    'Ref_Year': 'numeric', 'Ref_Journal': 'character'}
-        for key in ref_vars:
-            cur.execute("select name from attribute_type where name=?", [key])
-            if not cur.fetchone():
-                cur.execute("insert into attribute_type (name,date,owner,memo,caseOrFile,valuetype) "
-                            "values(?,?,?,?,?,?)",
-                            (key, now_date, self.app.settings['codername'], "", 'file', ref_vars[key]))
-        self.app.conn.commit()
+        changed_tables = create_reference_file_attributes(self.app)
         self.app.delete_backup = False
-        self._emit_project_table_changes(['attribute_type'])
+        if changed_tables:
+            self._emit_project_table_changes(changed_tables)
 
     # PDF attachments
 
@@ -484,28 +480,26 @@ class ZoteroImport:
             return
         chosen = [candidates[i] for i in selected]  # [(item, [adjuntos]), ...]. [(item, [attachments]), ...].
 
-        # Insert the chosen references with a progress bar and a single commit at the end.
+        # Insert the chosen references in one batch: one commit, one event, and no event
+        # processing while the transaction is open.
         self._ensure_ref_attributes()
         cur.execute("select coalesce(max(risid), 0) from ris")
         next_risid = cur.fetchone()[0]
         pairs = []  # (risid, [adjuntos]). (risid, [attachments]).
-        if chosen:
-            insert_progress = QtWidgets.QProgressDialog(
-                _("Importing references"), None, 0, len(chosen), self.refs_dialog)
-            insert_progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-            insert_progress.setWindowTitle(_("Zotero import"))
-            insert_progress.setMinimumDuration(0)
-            insert_progress.show()
-            done = 0
-            for it, attaches in chosen:
-                next_risid += 1
-                self._insert_reference(it, next_risid, commit=False)
-                pairs.append((next_risid, attaches))
-                done += 1
-                if done % 25 == 0 or done == len(chosen):
-                    insert_progress.setValue(done)
-                    QtWidgets.QApplication.processEvents()
-            self.app.conn.commit()  # Single commit for all refs.
+        ris_rows = []
+        for it, attaches in chosen:
+            next_risid += 1
+            ris_rows.extend(self._reference_rows(it, next_risid))
+            pairs.append((next_risid, attaches))
+        try:
+            cur.executemany("insert into ris (risid, tag, longtag, value) values (?,?,?,?)", ris_rows)
+            self.app.conn.commit()
+        except sqlite3.Error as err:
+            self.app.conn.rollback()
+            logger.warning(f"Zotero references import failed: {err}")
+            Message(self.app, _("Zotero import"), _("References not imported: ") + str(err), "warning").exec()
+            return
+        self._emit_project_table_changes(['ris'])
         self.refs_dialog.get_data()
 
         # Download and link all attachments of each chosen reference (if requested); repeated names
@@ -564,10 +558,27 @@ class ZoteroImport:
         cols = self._fetch_collections()
         if not cols:
             return ""  # sin colecciones: biblioteca completa. No collections: whole library.
+        names = {key: name for key, name, _parent in cols}
+        parents = {key: parent for key, _name, parent in cols}
+        labelled = []
+        for key, name, _parent in cols:
+            # Path from the top collection, so sub-collections with the same name differ.
+            path = [name]
+            parent = parents.get(key)
+            while parent in names and len(path) < 20:
+                path.insert(0, names[parent])
+                parent = parents.get(parent)
+            labelled.append((" / ".join(path), key))
         options = [_("Whole library")]
         keys = [""]
-        for key, name in sorted(cols, key=lambda x: (x[1] or "").lower()):
-            options.append(name)
+        for label, key in sorted(labelled, key=lambda x: x[0].lower()):
+            # The choice comes back as text: number a label that is still repeated.
+            unique_label = label
+            number = 2
+            while unique_label in options:
+                unique_label = f"{label} ({number})"
+                number += 1
+            options.append(unique_label)
             keys.append(key)
         choice, ok = QtWidgets.QInputDialog.getItem(
             self.refs_dialog, _("Zotero import"), _("Import from:"), options, 0, False)

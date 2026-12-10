@@ -22,6 +22,7 @@ https://qualcoder.org/
 """
 
 import datetime
+import json
 import os
 from pathlib import Path
 from rispy import TAG_KEY_MAPPING
@@ -41,7 +42,7 @@ from .helpers import Message, extract_epub_fulltext, ExportDirectoryPathDialog
 from .pdf_preview import DialogPdfPreview
 from .manage_references_import import ATTACHMENT_EXTENSIONS, existing_reference_signatures, \
     reference_signature
-from .ris import Ris, RisImport, ref_types
+from .ris import create_reference_file_attributes, reference_year, Ris, RisImport, ref_types
 from .select_items import DialogSelectItems
 from .view_av import DialogViewAV
 from .view_image import DialogViewImage
@@ -79,6 +80,9 @@ class DialogReferenceManager(QtWidgets.QDialog):
         self.pdf_import_code_highlights = None
         # Attachments imported in the current batch, to update the search index once.
         self.attachments_imported = 0
+        # Attachment files under the folder of the imported file, scanned once per import.
+        self._attachment_scan_folder = None
+        self._attachment_scan = {}
         self.files = []
         self.av_dialog_open = None
         self.refs = []
@@ -255,9 +259,8 @@ class DialogReferenceManager(QtWidgets.QDialog):
         action_files_desc = menu.addAction(_("Descending"))
         action_url = None
         row = self.ui.tableWidget_files.currentRow()
-        ref_text = self.ui.tableWidget_files.item(row, 0).text()
-        if ref_text is None:
-            ref_text = ""
+        ref_item = self.ui.tableWidget_files.item(row, 0)  # None without a current row.
+        ref_text = ref_item.text() if ref_item is not None else ""
         # Regex HTTP HTTPS protocol
         regex_http = QtCore.QRegularExpression(
             r"https?:\/\/(?:www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,63}\b(?:[-a-zA-Z0-9()@:%_\+.~#?&\/=]*)")
@@ -308,6 +311,8 @@ class DialogReferenceManager(QtWidgets.QDialog):
             self.av_dialog_open.mediaplayer.stop()
             self.av_dialog_open = None
         row = self.ui.tableWidget_files.currentRow()
+        if row < 0 or row >= len(self.files):
+            return
         if self.files[row]['mediapath'] is not None and 'docs:' != self.files[row]['mediapath'][0:5]:
             if len(self.files[row]['mediapath']) > 6 and self.files[row]['mediapath'][:7] in ("/images", "images:"):
                 self.view_image(row)
@@ -404,6 +409,8 @@ class DialogReferenceManager(QtWidgets.QDialog):
             match_stats = []
             for ref in self.refs:
                 ref_words_set = set(ref['split_title'])
+                if not ref_words_set:
+                    continue  # Reference without a title.
                 proportion_matching = len(ref_words_set.intersection(file_['split_name'])) / len(ref_words_set)
                 if proportion_matching > 0.7:
                     match_stats.append([ref['risid'], proportion_matching, ref['split_title']])
@@ -457,7 +464,7 @@ class DialogReferenceManager(QtWidgets.QDialog):
             self.ui.tableWidget_refs.setItem(row, REF_TYPE, item)
             year_of_ref = ""
             if 'PY' in ref:
-                year_of_ref = ''.join(ch for ch in ref['PY'] if ch.isdigit())  # Digits only
+                year_of_ref = reference_year(ref['PY'])
             item = QtWidgets.QTableWidgetItem(year_of_ref)
             item.setFlags(QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEnabled)
             self.ui.tableWidget_refs.setItem(row, REF_YEAR, item)
@@ -763,10 +770,10 @@ class DialogReferenceManager(QtWidgets.QDialog):
         for s in selection:
             short_tag, long_tag = s['name'].split(": ")
             cur.execute("insert into ris (risid,tag,longtag, value) values(?,?,?,'')", [int(ris_id), short_tag, long_tag])
-            self.app.conn.commit()
+        self.app.conn.commit()
         self.get_data()
         self.app.delete_backup = False
-        self._emit_project_table_changes(['attribute_type'])
+        self._emit_project_table_changes(['ris'])
 
     def export_references(self):
         """ Export references to .ris file. """
@@ -854,6 +861,7 @@ class DialogReferenceManager(QtWidgets.QDialog):
 
         self.pdf_import_code_highlights = None  # Asked once.
         self.attachments_imported = 0
+        self._attachment_scan_folder = None
         RisImport(self.app, self.parent_text_edit, self)  # self: For dialog and db.
         self._update_vectorstore()
         self.get_data()
@@ -947,12 +955,41 @@ class DialogReferenceManager(QtWidgets.QDialog):
                 return c
         # Last resort: look the name up anywhere under the .ris folder
         if ris_dir and basename.lower().endswith(ATTACHMENT_EXTENSIONS):
-            for root, _dirs, files in os.walk(ris_dir):
-                for name in files:
-                    if name.lower() == basename.lower():
-                        return os.path.join(root, name)
+            found = self._attachment_files_under(ris_dir).get(basename.lower())
+            if found:
+                return found
         logger.debug(f"Attachment not found on disk: {value!r} (cleaned: {raw!r})")
         return None
+
+    def _attachment_files_under(self, folder):
+        """
+        Supported attachment files anywhere under the folder, as lowercase name: path. Scanned
+        once per import, a scan per missing attachment froze the import in large folders.
+        """
+
+        if self._attachment_scan_folder != folder:
+            self._attachment_scan = {}
+            for root, _dirs, files in os.walk(folder):
+                for name in files:
+                    if name.lower().endswith(ATTACHMENT_EXTENSIONS):
+                        self._attachment_scan.setdefault(name.lower(), os.path.join(root, name))
+            self._attachment_scan_folder = folder
+        return self._attachment_scan
+
+    def _pseudonymise_text(self, text_):
+        """
+        Pseudonym replacement from pseudonyms.json in the project folder, as in
+        manage_files.load_file_text.
+        """
+
+        try:
+            with open(Path(self.app.project_path) / "pseudonyms.json", "r") as f:
+                pseudonyms = json.load(f)
+        except FileNotFoundError:
+            return text_
+        for pseudonym in pseudonyms:
+            text_ = re.sub(rf"(?<!\w){re.escape(pseudonym['original'])}(?!\w)", pseudonym['pseudonym'], text_)
+        return text_
 
     def _import_attachment_file(self, file_path, progress=None, notify:bool=True):
         """
@@ -999,6 +1036,11 @@ class DialogReferenceManager(QtWidgets.QDialog):
             elif ext == ".epub":
                 # Extraction shared with manage_files: same text through either route
                 text_ = extract_epub_fulltext(file_path)
+                # Line endings, BOM and pseudonyms as in manage_files.load_file_text.
+                text_ = text_.replace("\r\n", "\n").replace("\r", "\n")
+                if text_ and text_[0] == "\ufeff":
+                    text_ = text_[1:]
+                text_ = self._pseudonymise_text(text_)
             else:
                 logger.warning(f"Unsupported attachment type, not imported: {file_path}")
                 return None
@@ -1202,19 +1244,30 @@ class DialogReferenceManager(QtWidgets.QDialog):
                 pass
         # Get reference year from examining several tags
         if 'PY' in ref:
-            attr_values['Ref_Year'] = ref['PY']
+            attr_values['Ref_Year'] = reference_year(ref['PY'])
         if attr_values['Ref_Year'] == "" and 'Y1' in ref:
-            attr_values['Ref_Year'] = ref['Y1']
+            attr_values['Ref_Year'] = reference_year(ref['Y1'])
         attr_values['Ref_Journal'] = ref['journal_vol_issue']
 
         cur = self.app.conn.cursor()
+        sql = "update attribute set value=? where id=? and name=?"
+        values_missing = False
         for fid in fid_list:  # file_row_model_index:
             cur.execute("update source set risid=? where id=?", [ris_id, fid])
             self.app.conn.commit()
-            sql = "update attribute set value=? where id=? and name=?"
             for attribute in attr_values:
                 cur.execute(sql, [attr_values[attribute], fid, attribute])
+                values_missing = values_missing or cur.rowcount == 0
                 self.app.conn.commit()
+        if values_missing:
+            # No Ref_ attributes in the project yet, or none for these files: create, then store.
+            changed_tables = create_reference_file_attributes(self.app)
+            for fid in fid_list:
+                for attribute in attr_values:
+                    cur.execute(sql, [attr_values[attribute], fid, attribute])
+            self.app.conn.commit()
+            if 'attribute_type' in changed_tables:
+                self._emit_project_table_changes(['attribute_type'])
         if notify:
             self._emit_project_table_changes(['source', 'attribute'])
         self.get_data()
@@ -1281,7 +1334,8 @@ class DialogReferenceManager(QtWidgets.QDialog):
             cur.execute("select tag from ris where risid=? and tag=?", [ris_id, key])
             key_exists = cur.fetchone()
             if not key_exists:
-                cur.execute("insert into ris (risid,tag,longtag,value) values(?,?,?,'')", [ris_id, key,longtag])
+                cur.execute("insert into ris (risid,tag,longtag,value) values(?,?,?,'')",
+                            [ris_id, key, TAG_KEY_MAPPING.get(key, "")])
                 self.app.conn.commit()
             if key in ("AB", "N1"):
                 value = ui_re.tableWidget.cellWidget(row, 2).toPlainText()
@@ -1472,7 +1526,7 @@ class DialogNewReference(QtWidgets.QDialog):
                 self.ab_text_edit.setText(data_persist.get("AB", ""))
                 self.ui.tableWidget.setCellWidget(row + 1, 2, self.ab_text_edit)
             elif key == "N1":
-                self.n1_text_edit.setText(data_persist.get("AB", ""))
+                self.n1_text_edit.setText(data_persist.get("N1", ""))
                 self.ui.tableWidget.setCellWidget(row + 1, 2, self.n1_text_edit)
             else:
                 value = data_persist.get(key, "")
@@ -1494,12 +1548,12 @@ ref_type_fields = {
     'CPAPER': 'TI T2 AU PY VL NV IS SN CY PB SE SP EP DO UR KW N1',
     'EBOOK': 'TI T2 AU PY VL NV IS SN CY PB SP EP OP RP DO KW N1',
     'ECHAP': 'TI T2 AU PY VL NV IS SE SN CY PB SP EP OP RP DO KW N1',
-    'EJOUR': 'TI AU PY JO VL IS SP EP DO UR AB DO UR KW N1',
+    'EJOUR': 'TI AU PY JO VL IS SP EP DO UR AB KW N1',
     'ENCYC': 'TI T2 AU PY VL NV IS SN CY PB SP EP OP RP KW N1',
     'GEN': 'TI T2 AU PY VL NV IS SN CY PB SP EP OP RP DO KW N1',
-    'INPR': 'TI AU PY JO DO UR AB DO UR KW N1',
-    'JOUR': 'TI AU PY JO VL IS SP EP DO UR AB DO UR KW N1',
-    'MULTI': 'TI T2 AU PY M3 CY PB OP RP DO UR KW KW N1',
+    'INPR': 'TI AU PY JO DO UR AB KW N1',
+    'JOUR': 'TI AU PY JO VL IS SP EP DO UR AB KW N1',
+    'MULTI': 'TI T2 AU PY M3 CY PB OP RP DO UR KW N1',
     'NEWS': 'TI AU PY CY ET IS VL NV AB SE SP DO EP SN UR KW N1',
     'RPRT': 'TI AU PY CY ET IS VL NV AB SP DO EP SN UR KW N1',
     'SER': 'TI AU PY CY ET IS VL NV AB SP DO EP SN UR KW N1',

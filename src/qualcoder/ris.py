@@ -24,12 +24,15 @@ https://qualcoder.org/
 import datetime
 import logging
 from pathlib import Path
+import re
 import rispy
+import sqlite3
 from PyQt6 import QtWidgets
 
 from .helpers import select_file_to_open
 from .manage_references_import import ATTACHMENT_TAGS, existing_reference_signatures, \
     import_progress_dialog, reference_signature
+from .text_decoding import decode_text_with_best_encoding
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,59 @@ country_names = [
     "Vanuatu", "Vatican City", "Venezuela", "Vietnam", "Yemen", "Zambia", "Zimbabwe"]
 
 
+# Longest first, so 'Papua New Guinea' is matched before 'Guinea'.
+COUNTRY_NAMES_LONGEST_FIRST = sorted(country_names, key=len, reverse=True)
+
+REFERENCE_FILE_ATTRIBUTES = {'Ref_Authors': 'character', 'Ref_Title': 'character', 'Ref_Type': 'character',
+                             'Ref_Year': 'numeric', 'Ref_Journal': 'character'}
+
+
+def create_reference_file_attributes(app) -> list[str]:
+    """ Create the Ref_ file attributes and their empty value for each file, where missing.
+    Shared by the RIS and Zotero imports and by linking a reference to a file.
+    Returns the names of the changed tables, for the project event. """
+
+    names = list(REFERENCE_FILE_ATTRIBUTES)
+    now_date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    owner = app.settings['codername']
+    changed_tables = []
+    cur = app.conn.cursor()
+    try:
+        cur.execute("select name from attribute_type where name in (?,?,?,?,?)", names)
+        existing_types = {row[0] for row in cur.fetchall()}
+        new_types = [(name, now_date, owner, "", 'file', REFERENCE_FILE_ATTRIBUTES[name])
+                     for name in names if name not in existing_types]
+        if new_types:
+            cur.executemany("insert into attribute_type (name,date,owner,memo,caseOrFile, valuetype) values(?,?,?,?,?,?)",
+                            new_types)
+            changed_tables.append('attribute_type')
+        cur.execute("select id from source")
+        source_ids = [row[0] for row in cur.fetchall()]
+        cur.execute("select id, name from attribute where name in (?,?,?,?,?)", names)
+        existing_values = set(cur.fetchall())
+        placeholders = [(name, source_id, now_date, owner) for source_id in source_ids for name in names
+                        if (source_id, name) not in existing_values]
+        if placeholders:
+            # One batch and one commit, a commit per row is slow on large projects.
+            cur.executemany("insert into attribute (name, attr_type, value, id, date, owner) values(?,'file','',?,?,?)",
+                            placeholders)
+            changed_tables.append('attribute')
+        if changed_tables:
+            app.conn.commit()
+    except sqlite3.Error:
+        app.conn.rollback()
+        raise
+    return changed_tables
+
+
+def reference_year(value:str) -> str:
+    """ Four digit year of a RIS or PubMed date, e.g. '2022 Nov 1' or '2022/11/01/'.
+    Returns the stripped value when it has no four digit year. """
+
+    match = re.search(r"\d{4}", value)
+    return match.group(0) if match else value.strip()
+
+
 class Ris:
     """ Load ris list of dictionaries.
         Format RIS to Vancouver or APA for display.
@@ -78,17 +134,17 @@ class Ris:
         self.refs = []
         cur = self.app.conn.cursor()
         if not selected_ris:
-            cur.execute("select distinct risid from ris order by risid")
+            cur.execute("select risid, tag, longtag, value from ris order by risid, rowid")
         else:
-            cur.execute("select distinct risid from ris where risid=?", [selected_ris])
-        ris_ids_res = cur.fetchall()
-        if not ris_ids_res:  # May be empty if selected_ris is incorrect or no references present
-            return
-        for ris_id in ris_ids_res:
-            ref = {'risid': ris_id[0]}
-            details = str(ris_id[0]) + " "
-            cur.execute("select tag, longtag, value from ris where risid=?", [ris_id[0]])
-            ris_result = cur.fetchall()
+            cur.execute("select risid, tag, longtag, value from ris where risid=? order by rowid", [selected_ris])
+        # One query for all references, grouped here. A query per reference scans the table each time.
+        rows_by_risid = {}
+        for row in cur.fetchall():
+            rows_by_risid.setdefault(row[0], []).append(row[1:])
+        # May be empty if selected_ris is incorrect or no references present
+        for risid, ris_result in rows_by_risid.items():
+            ref = {'risid': risid}
+            details = str(risid) + " "
             jnl_or_secondary_title = ""
             for tpl in ris_result:
                 ref[tpl[0]] = tpl[2]
@@ -166,7 +222,8 @@ class Ris:
         # Get the first title based on this order
         for tag in ("TI", "T1", "ST", "TT"):
             try:
-                title = f"{ref[tag]}.\n"
+                title = ref[tag] if ref[tag].endswith(".") else f"{ref[tag]}."
+                title += "\n"
                 break
             except KeyError:
                 pass
@@ -306,9 +363,11 @@ class Ris:
             text_list[i] = text_list[i].lower()
         apa_title = " ".join(text_list)
         # Find and capitalise country names
-        for country_name in country_names:
+        for country_name in COUNTRY_NAMES_LONGEST_FIRST:
             if country_name.lower() in apa_title:
-                apa_title = apa_title.replace(country_name.lower(), country_name)
+                # Whole words, also with a demonym ending (indian), not inside a word (woman).
+                apa_title = re.sub(rf"\b{re.escape(country_name.lower())}(?=(?:n|s|ns|an|ans|ian|ians|i|is)?\b)",
+                                   country_name, apa_title)
         return apa_title
 
 
@@ -336,13 +395,11 @@ class RisImport:
         self.refs_dialog = refs_dialog
         self.imported_filepath = ""
         file_path = select_file_to_open(self.app, _('Select RIS or NBIB references file'),
-                                        "(*.ris *.RIS *.nbib *.txt)")
+                                        "(*.ris *.RIS *.nbib *.NBIB *.txt)")
         if file_path:
             self.imported_filepath = file_path  # Original path.
-            if file_path.endswith(".nbib"):
+            if file_path.lower().endswith(".nbib") or self._is_pubmed_format(file_path):
                 file_path = self.nbib_to_ris(file_path)
-            self.create_file_attributes()
-            self.create_file_placeholder_attributes()
             self.import_ris_file(file_path)
 
     def _emit_project_table_changes(self, tables):
@@ -352,52 +409,13 @@ class RisImport:
             self.app.project_events.emit_table_changes(tables, source=self)
 
     def create_file_attributes(self):
-        """ Creates the attributes for Ref_Authors, Ref_Title, Ref_Type, Ref_Year, Ref_Journal """
+        """ Creates the attributes for Ref_Authors, Ref_Title, Ref_Type, Ref_Year, Ref_Journal
+        and their empty value for each file. """
 
-        now_date = str(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        cur = self.app.conn.cursor()
-        ref_vars = {'Ref_Authors': 'character', 'Ref_Title': 'character', 'Ref_Type': 'character',
-                    'Ref_Year': 'numeric', 'Ref_Journal': 'character'}
-        created = False
-        for key in ref_vars:
-            cur.execute("select name from attribute_type where name=?", [key])
-            res = cur.fetchone()
-            if not res:
-                cur.execute("insert into attribute_type (name,date,owner,memo,caseOrFile, valuetype) values(?,?,?,?,?,?)",
-                        (key, now_date, self.app.settings['codername'], "", 'file', ref_vars[key]))
-                self.app.conn.commit()
-                created = True
+        changed_tables = create_reference_file_attributes(self.app)
         self.app.delete_backup = False
-        if created:
-            self._emit_project_table_changes(['attribute_type'])
-
-    def create_file_placeholder_attributes(self):
-        """ Creates empty placeholder attributes for each file.
-         Duplicated the methods manage_files.check_attribute_placeholders """
-
-        cur = self.app.conn.cursor()
-        sql = "select id from source "
-        cur.execute(sql)
-        sources = cur.fetchall()
-        sql = 'select name from attribute_type where caseOrFile ="file"'
-        cur.execute(sql)
-        attr_types = cur.fetchall()
-        attr_types = ["Ref_Authors", "Ref_Title", "Ref_Type", "Ref_Year", "Ref_Journal"]
-        insert_sql = "insert into attribute (name, attr_type, value, id, date, owner) values(?,'file','',?,?,?)"
-        created = False
-        for source in sources:
-            for att in attr_types:
-                sql = "select value from attribute where id=? and name=?"
-                cur.execute(sql, [source[0], att])
-                res = cur.fetchone()
-                if res is None:
-                    placeholders = [att, source[0], datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                    self.app.settings['codername']]
-                    cur.execute(insert_sql, placeholders)
-                    self.app.conn.commit()
-                    created = True
-        if created:
-            self._emit_project_table_changes(['attribute'])
+        if changed_tables:
+            self._emit_project_table_changes(changed_tables)
 
     def import_ris_file(self, filepath):
         """
@@ -424,8 +442,30 @@ class RisImport:
         max_risid = 0
         if res is not None and res[0] is not None:
             max_risid = res[0]
-        with open(filepath, 'r', encoding="utf-8", errors="surrogateescape") as ris_file:
-            entries = rispy.load(ris_file, list_tags=list_tags)
+        # File chosen by the user, for the log messages (not the temporary nbib conversion).
+        source_filepath = str(self.imported_filepath or filepath)
+        ris_text = decode_text_with_best_encoding(filepath, trust_language=False)[0]
+        # No blank lines: from the second record on, one right after TY makes rispy fail.
+        ris_text = "\n".join(line for line in ris_text.splitlines() if line.strip())
+        record_starts = [m.start() for m in re.finditer(r"^TY  -", ris_text, re.MULTILINE)]
+        record_ends = [m.start() for m in re.finditer(r"^ER  -", ris_text, re.MULTILINE)]
+        # A last record without its ER line would be dropped by rispy.
+        if record_starts and (not record_ends or record_starts[-1] > record_ends[-1]):
+            ris_text += "\nER  - \n"
+            record_ends.append(len(ris_text))
+        try:
+            entries = rispy.loads(ris_text, list_tags=list_tags)
+        except Exception as err:
+            # rispy raises KeyError and others on malformed records, e.g. loose text after TY.
+            logger.warning(f"References file not parsed: {source_filepath} : {err!r}")
+            self.parent_text_edit.append(_("The references file could not be read: ") + source_filepath +
+                                         "\n========")
+            return
+        # rispy drops a record without TY and merges one without ER into the previous record.
+        records_in_file = max(len(record_starts), len(record_ends))
+        if records_in_file > len(entries):
+            self.parent_text_edit.append(_("Incomplete records skipped (no TY or ER line): ") +
+                                         str(records_in_file - len(entries)))
 
         # .ris folder, to resolve relative attachment paths.
         ris_dir = str(Path(self.imported_filepath).parent) if self.imported_filepath \
@@ -465,8 +505,8 @@ class RisImport:
                 if not isinstance(value, str):
                     continue
                 triples.append((tag, longtag, value))
-            if not triples:
-                continue
+            if all(tag == "TY" for tag, _longtag, _value in triples):
+                continue  # Nothing but the reference type.
             sig = reference_signature([(t, v) for t, _lt, v in triples])
             ref_dup = bool(sig) and (sig in existing_sigs or sig in seen_sigs)
             if sig:
@@ -480,8 +520,8 @@ class RisImport:
                     p = self.refs_dialog._resolve_attachment_path(v, ris_dir)
                     if p and p not in attach_paths:
                         attach_paths.append(p)
-                    elif p is None:
-                        unresolved += 1
+                    elif p is None and not v.strip().strip('"\'').lower().startswith(("http://", "https://")):
+                        unresolved += 1  # Web links are not missing files.
             attach_label = ""
             attach_dup = False
             if attach_paths:
@@ -500,7 +540,7 @@ class RisImport:
             candidates.append((triples, attach_paths))
 
         if not rows:
-            self.parent_text_edit.append(_("No references found in: ") + filepath + "\n========")
+            self.parent_text_edit.append(_("No references found in: ") + source_filepath + "\n========")
             return
 
         # Preview dialog with checkboxes.
@@ -514,20 +554,28 @@ class RisImport:
         want_attachments = dialog.import_attachments()
         dialog.deleteLater()  # One per import, not kept.
         if not selected:
+            self.parent_text_edit.append(_("No references were selected.") + "\n========")
             return
         chosen = [candidates[i] for i in selected]
+        self.create_file_attributes()
 
         # Insert the chosen references, one commit.
         new_entries = 0
         pairs = []  # (risid, [attachment paths]).
-        for triples, attach_paths in chosen:
-            max_risid += 1
-            for tag, longtag, value in triples:
-                cur.execute("insert into ris (risid,tag,longtag,value) values (?,?,?,?)",
-                            [max_risid, tag, longtag, value])
-            pairs.append((max_risid, attach_paths))
-            new_entries += 1
-        self.app.conn.commit()
+        try:
+            for triples, attach_paths in chosen:
+                max_risid += 1
+                for tag, longtag, value in triples:
+                    cur.execute("insert into ris (risid,tag,longtag,value) values (?,?,?,?)",
+                                [max_risid, tag, longtag, value])
+                pairs.append((max_risid, attach_paths))
+                new_entries += 1
+            self.app.conn.commit()
+        except (sqlite3.Error, UnicodeError) as err:
+            self.app.conn.rollback()
+            logger.warning(f"References import failed: {source_filepath} : {err}")
+            self.parent_text_edit.append(_("References not imported: ") + str(err) + "\n========")
+            return
         if new_entries > 0:
             self._emit_project_table_changes(['ris'])
         if self.refs_dialog:
@@ -569,7 +617,7 @@ class RisImport:
                 self.app.project_events.emit_table_changes(['source', 'attribute'], source=None)
             self.refs_dialog.get_data()
 
-        msg = _("Bibliography loaded from: ") + filepath + "\n"
+        msg = _("Bibliography loaded from: ") + source_filepath + "\n"
         msg += _("References imported: ") + str(new_entries)
         if want_attachments:
             msg += "\n" + _("Attachments linked: ") + str(linked)
@@ -635,61 +683,86 @@ class RisImport:
             label += f" ({year})"
         return label
 
+    def _is_pubmed_format(self, filepath):
+        """ PubMed format saved with another extension, e.g. .txt. It starts with the PMID line. """
+
+        with open(filepath, "rb") as source_file:
+            head = source_file.read(64)
+        return head.decode("utf-8", errors="ignore").lstrip("\ufeff \t\r\n").startswith("PMID- ")
+
+    def _nbib_records(self, nbib_text):
+        """ Split PubMed format text into records, each a list of [tag, value] fields.
+        A blank line or a PMID line starts a new record. Continuation lines are joined to their
+        field. Tags keep the six character nbib form, e.g. 'TI  - '. """
+
+        records = []
+        fields = []
+        for line in nbib_text.splitlines():
+            line = line.rstrip()
+            if line == "":
+                if fields:
+                    records.append(fields)
+                    fields = []
+            elif line.startswith("      "):
+                if fields:
+                    fields[-1][1] += " " + line.strip()
+            elif line[4:5] == "-":
+                tag = line[:4] + "- "
+                if tag == "PMID- " and fields:
+                    records.append(fields)
+                    fields = []
+                fields.append([tag, line[6:].strip()])
+        if fields:
+            records.append(fields)
+        return records
+
     def nbib_to_ris(self, nbib_filepath):
         """ Create a temporary ris file from the PubMed nbib file.
          Stored in .qualcoder """
 
-        # To find abstract and add the subsequent lines, without adding unknown lines to another tag
-        abstract_tag = False
-
-        ris_data = ""
-        with open(nbib_filepath, "r", encoding="utf-8", errors="backslashreplace") as nbib_file:
-            for line in nbib_file:
-                line = line.rstrip()
-                # print(line)
-                if line.startswith("PMID"):  # new record
-                    ris_data += "TY  - JOUR"
-                if line == "":  # End of nbib record
-                    abstract_tag = False
-                    ris_data += "\nER  -\n\n"
-                else:
-                    tag = nbib_tags.get(line[:6])
-                    data = line[6:]
-                    if line.startswith("AB  - "):
-                        abstract_tag = True
-                    elif abstract_tag and tag not in (None, ""):
-                        abstract_tag = False
-                    if tag is not None and tag != "":
-                        ris_data += "\n" + tag + data
-                    elif tag is not None and abstract_tag and tag == "":  # Continued line for abstract
-                        ris_data += " " + data
-        # Add final record tag
-        ris_data += "\nER  -\n\n"
+        nbib_text = decode_text_with_best_encoding(nbib_filepath, trust_language=False)[0]
+        ris_lines = []
+        for fields in self._nbib_records(nbib_text):
+            ris_lines.append("TY  - JOUR")
+            doi_found = False
+            for nbib_tag, value in fields:
+                if nbib_tag == "DP  - ":
+                    # Year only in PY, the full PubMed date in DA.
+                    year = reference_year(value)
+                    ris_lines.append("PY  - " + year)
+                    if value != year:
+                        ris_lines.append("DA  - " + value)
+                elif nbib_tag in ("LID - ", "AID - "):
+                    # These also carry pii and other ids, keep the first doi.
+                    if value.endswith("[doi]") and not doi_found:
+                        ris_lines.append("DO  - " + value[:-5].strip())
+                        doi_found = True
+                elif nbib_tag in nbib_tags:
+                    ris_lines.append(nbib_tags[nbib_tag] + value)
+            ris_lines.append("ER  - \n")
 
         ris_file_path = Path(self.app.confighome) / "temp_nbib_to_ris.ris"
         with open(ris_file_path, "w", encoding="utf-8") as ris_data_file:
-            ris_data_file.write(ris_data)
-        return ris_file_path
+            ris_data_file.write("\n".join(ris_lines))
+        return str(ris_file_path)
 
 
 # PubMed nbib to ris reference tags
+# DP (date), LID and AID (doi) and continuation lines are converted in nbib_to_ris
 nbib_tags = {
             "PMID- ": "ID  - ",  # PubMed ID
             "TI  - ": "TI  - ",  # Title
             "JT  - ": "T2  - ",  # Journal Title
             "TA  - ": "JO  - ",  # Journal Abbreviation
             "AU  - ": "AU  - ",  # Author
-            "DP  - ": "PY  - ",  # Publication Year
             "VI  - ": "VL  - ",  # Volume
             "IP  - ": "IS  - ",  # Issue
             "PG  - ": "SP  - ",  # Start Page
-            "LID - ": "DO  - ",  # DOI
             "AB  - ": "AB  - ",  # Abstract
             "PL  - ": "CY  - ",  # Place of Publication
             "PB  - ": "PB  - ",  # Publisher
             "ED  - ": "ED  - ",  # Editor
             "MH  - ": "KW  - ",  # Keywords
-            "      ": ""    # line continuation, e.g. abstract
         }
 # "FAU - ": "AU  - ",  # Full Author Name - seems superfluous, but might have to review this
 
