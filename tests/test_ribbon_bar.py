@@ -264,6 +264,18 @@ class TestRibbonBar(TestCase):
         self.assertTrue(Path(check_mark).is_file())
         self.assertFalse(QtGui.QImage(check_mark).isNull())
 
+    def test_status_title_is_hidden_rather_than_cut_when_the_bar_is_narrow(self):
+        title = QtWidgets.QLabel("A long report title in the status area of the bar", self.bar)
+        title.setProperty("role", "status_title")
+        title.setGeometry(420, 4, 400, 50)
+        RibbonBar(self.bar)
+        for width in (1600, 700):
+            with self.subTest(width=width):
+                self._show(width)
+                if title.isVisible():
+                    self.assertLessEqual(title.fontMetrics().horizontalAdvance(title.text()), title.width())
+        self.assertFalse(title.isVisible())
+
     def test_status_title_takes_a_larger_font_that_fits_its_height(self):
         title = QtWidgets.QLabel("SQL reports", self.bar)
         title.setProperty("role", "status_title")

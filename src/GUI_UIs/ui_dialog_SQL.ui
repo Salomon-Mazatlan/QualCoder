@@ -48,7 +48,7 @@
        <widget class="QLabel" name="label_title">
         <property name="geometry">
          <rect>
-          <x>233</x>
+          <x>366</x>
           <y>4</y>
           <width>480</width>
           <height>50</height>
@@ -70,7 +70,7 @@
        <widget class="QLabel" name="label">
         <property name="geometry">
          <rect>
-          <x>233</x>
+          <x>366</x>
           <y>56</y>
           <width>480</width>
           <height>24</height>
@@ -133,63 +133,106 @@ SQL</string>
          <rect>
           <x>74</x>
           <y>4</y>
-          <width>74</width>
-          <height>24</height>
+          <width>48</width>
+          <height>76</height>
          </rect>
         </property>
         <property name="toolTip">
          <string>Export to Excel</string>
         </property>
+        <property name="accessibleName">
+         <string>Export to Excel</string>
+        </property>
         <property name="text">
-         <string>Excel</string>
+         <string>Export</string>
         </property>
         <property name="iconSize">
          <size>
-          <width>18</width>
-          <height>18</height>
+          <width>28</width>
+          <height>28</height>
          </size>
         </property>
         <property name="toolButtonStyle">
-         <enum>Qt::ToolButtonStyle::ToolButtonTextBesideIcon</enum>
+         <enum>Qt::ToolButtonStyle::ToolButtonTextUnderIcon</enum>
         </property>
         <property name="autoRaise">
          <bool>true</bool>
+        </property>
+       </widget>
+       <widget class="QLabel" name="label_group_excel">
+        <property name="geometry">
+         <rect>
+          <x>74</x>
+          <y>82</y>
+          <width>48</width>
+          <height>18</height>
+         </rect>
+        </property>
+        <property name="font">
+         <font>
+          <pointsize>10</pointsize>
+         </font>
+        </property>
+        <property name="text">
+         <string>Excel</string>
+        </property>
+        <property name="alignment">
+         <set>Qt::AlignmentFlag::AlignCenter</set>
         </property>
        </widget>
        <widget class="QToolButton" name="pushButton_csv">
         <property name="geometry">
          <rect>
-          <x>74</x>
-          <y>30</y>
-          <width>65</width>
-          <height>24</height>
+          <x>140</x>
+          <y>4</y>
+          <width>48</width>
+          <height>76</height>
          </rect>
         </property>
         <property name="toolTip">
          <string>Export to CSV file</string>
         </property>
+        <property name="accessibleName">
+         <string>Export to CSV file</string>
+        </property>
         <property name="text">
-         <string>CSV</string>
+         <string>Export</string>
         </property>
         <property name="iconSize">
          <size>
-          <width>18</width>
-          <height>18</height>
+          <width>28</width>
+          <height>28</height>
          </size>
         </property>
         <property name="toolButtonStyle">
-         <enum>Qt::ToolButtonStyle::ToolButtonTextBesideIcon</enum>
+         <enum>Qt::ToolButtonStyle::ToolButtonTextUnderIcon</enum>
         </property>
         <property name="autoRaise">
          <bool>true</bool>
         </property>
        </widget>
+       <widget class="QLabel" name="label_delimiter">
+        <property name="geometry">
+         <rect>
+          <x>191</x>
+          <y>4</y>
+          <width>64</width>
+          <height>24</height>
+         </rect>
+        </property>
+        <property name="text">
+         <string>Delimiter</string>
+        </property>
+        <property name="buddy">
+         <cstring>comboBox_delimiter</cstring>
+        </property>
+       </widget>
        <widget class="QComboBox" name="comboBox_delimiter">
         <property name="geometry">
          <rect>
-          <x>141</x>
-          <y>30</y>
-          <width>70</width>
+          <x>258</x>
+          <y>4</y>
+          <width>90</width>
           <height>24</height>
          </rect>
         </property>
@@ -220,23 +263,11 @@ SQL</string>
        <widget class="QCheckBox" name="checkBox_quote">
         <property name="geometry">
          <rect>
-          <x>74</x>
-          <y>56</y>
-          <width>73</width>
+          <x>191</x>
+          <y>30</y>
+          <width>157</width>
           <height>24</height>
          </rect>
-        </property>
-        <property name="minimumSize">
-         <size>
-          <width>120</width>
-          <height>0</height>
-         </size>
-        </property>
-        <property name="maximumSize">
-         <size>
-          <width>120</width>
-          <height>16777215</height>
-         </size>
         </property>
         <property name="toolTip">
          <string>All fields quoted with quotation marks.</string>
@@ -248,9 +279,9 @@ SQL</string>
        <widget class="QLabel" name="label_group_export">
         <property name="geometry">
          <rect>
-          <x>74</x>
+          <x>140</x>
           <y>82</y>
-          <width>137</width>
+          <width>208</width>
           <height>18</height>
          </rect>
         </property>
@@ -260,7 +291,7 @@ SQL</string>
          </font>
         </property>
         <property name="text">
-         <string>Export</string>
+         <string>CSV</string>
         </property>
         <property name="alignment">
          <set>Qt::AlignmentFlag::AlignCenter</set>
@@ -269,7 +300,20 @@ SQL</string>
        <widget class="Line" name="line_ribbon_2">
         <property name="geometry">
          <rect>
-          <x>214</x>
+          <x>125</x>
+          <y>6</y>
+          <width>12</width>
+          <height>92</height>
+         </rect>
+        </property>
+        <property name="orientation">
+         <enum>Qt::Vertical</enum>
+        </property>
+       </widget>
+       <widget class="Line" name="line_ribbon_3">
+        <property name="geometry">
+         <rect>
+          <x>351</x>
           <y>6</y>
           <width>12</width>
           <height>92</height>

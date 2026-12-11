@@ -753,7 +753,7 @@ class RibbonBar(QtCore.QObject):
             left = texts_start + rect.x()
             places[item] = QtCore.QRect(left, rect.y(), min(rect.width(), available - left), rect.height())
         fits = {item: place.width() >= min(rects[item].width(), 90) and self._wrapped_text_fits(item, place)
-                for item, place in places.items()}
+                and self._title_fits(item, place) for item, place in places.items()}
         any_text_fits = any(fits[item] for item in rects if item.kind == "text")
         for item, place in places.items():
             item.set_visible(fits[item] and (item.kind == "text" or any_text_fits))
@@ -772,6 +772,15 @@ class RibbonBar(QtCore.QObject):
         if item.kind != "text" or not label.wordWrap():
             return True
         return label.heightForWidth(place.width()) <= place.height()
+
+    @staticmethod
+    def _title_fits(item, place):
+        """A status title is shown whole or not at all."""
+
+        label = item.widget
+        if item.kind != "text" or label.property("role") != TITLE_ROLE:
+            return True
+        return max(label.fontMetrics().horizontalAdvance(line) for line in label.text().split("\n")) <= place.width()
 
     def _release_pressed_buttons(self):
         """Let go of a button that opened a dialog from its pressed signal.
