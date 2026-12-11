@@ -639,10 +639,10 @@ Regex cheatsheet: www.rexegg.com/regex-quickstart.html</string>
      <widget class="QToolButton" name="pushButton_edit">
       <property name="geometry">
        <rect>
-        <x>825</x>
+        <x>877</x>
         <y>4</y>
-        <width>48</width>
-        <height>76</height>
+        <width>146</width>
+        <height>24</height>
        </rect>
       </property>
       <property name="toolTip">
@@ -654,17 +654,16 @@ Avoid selecting text to delete or paste over if the selected text is underlined:
 As all assigned positions may be incorrect. </string>
       </property>
       <property name="text">
-       <string>Edit
-text</string>
+       <string>Edit text</string>
       </property>
       <property name="iconSize">
        <size>
-        <width>28</width>
-        <height>28</height>
+        <width>18</width>
+        <height>18</height>
        </size>
       </property>
       <property name="toolButtonStyle">
-       <enum>Qt::ToolButtonStyle::ToolButtonTextUnderIcon</enum>
+       <enum>Qt::ToolButtonStyle::ToolButtonTextBesideIcon</enum>
       </property>
       <property name="autoRaise">
        <bool>true</bool>
@@ -910,10 +909,10 @@ https://www.datacamp.com/cheat-sheet/regular-expresso</string>
      <widget class="QToolButton" name="pushButton_mark_speakers">
       <property name="geometry">
        <rect>
-        <x>877</x>
+        <x>825</x>
         <y>4</y>
-        <width>146</width>
-        <height>24</height>
+        <width>48</width>
+        <height>76</height>
        </rect>
       </property>
       <property name="toolTip">
@@ -924,16 +923,17 @@ Formatted like below for name detection.
 &quot;Name:&quot;, &quot;{Name}, or &quot;[Name]&quot;</string>
       </property>
       <property name="text">
-       <string>Mark speakers</string>
+       <string>Mark
+speakers</string>
       </property>
       <property name="iconSize">
        <size>
-        <width>18</width>
-        <height>18</height>
+        <width>28</width>
+        <height>28</height>
        </size>
       </property>
       <property name="toolButtonStyle">
-       <enum>Qt::ToolButtonStyle::ToolButtonTextBesideIcon</enum>
+       <enum>Qt::ToolButtonStyle::ToolButtonTextUnderIcon</enum>
       </property>
       <property name="autoRaise">
        <bool>true</bool>
@@ -2114,8 +2114,8 @@ Formatted like below for name detection.
   <tabstop>checkBox_search_all_files</tabstop>
   <tabstop>pushButton_previous</tabstop>
   <tabstop>pushButton_next</tabstop>
-  <tabstop>pushButton_edit</tabstop>
   <tabstop>pushButton_mark_speakers</tabstop>
+  <tabstop>pushButton_edit</tabstop>
   <tabstop>pushButton_undo_edit</tabstop>
   <tabstop>comboBox_export</tabstop>
   <tabstop>pushButton_font</tabstop>

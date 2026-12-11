@@ -174,9 +174,9 @@ class Ui_Dialog_code_text(object):
         self.pushButton_show_annotations.setAutoRaise(True)
         self.pushButton_show_annotations.setObjectName("pushButton_show_annotations")
         self.pushButton_edit = QtWidgets.QToolButton(parent=self.groupBox)
-        self.pushButton_edit.setGeometry(QtCore.QRect(825, 4, 48, 76))
-        self.pushButton_edit.setIconSize(QtCore.QSize(28, 28))
-        self.pushButton_edit.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        self.pushButton_edit.setGeometry(QtCore.QRect(877, 4, 146, 24))
+        self.pushButton_edit.setIconSize(QtCore.QSize(18, 18))
+        self.pushButton_edit.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.pushButton_edit.setAutoRaise(True)
         self.pushButton_edit.setObjectName("pushButton_edit")
         self.label_exports = QtWidgets.QLabel(parent=self.groupBox)
@@ -241,9 +241,9 @@ class Ui_Dialog_code_text(object):
         self.checkBox_auto_regex.setGeometry(QtCore.QRect(449, 56, 75, 24))
         self.checkBox_auto_regex.setObjectName("checkBox_auto_regex")
         self.pushButton_mark_speakers = QtWidgets.QToolButton(parent=self.groupBox)
-        self.pushButton_mark_speakers.setGeometry(QtCore.QRect(877, 4, 146, 24))
-        self.pushButton_mark_speakers.setIconSize(QtCore.QSize(18, 18))
-        self.pushButton_mark_speakers.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.pushButton_mark_speakers.setGeometry(QtCore.QRect(825, 4, 48, 76))
+        self.pushButton_mark_speakers.setIconSize(QtCore.QSize(28, 28))
+        self.pushButton_mark_speakers.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         self.pushButton_mark_speakers.setAutoRaise(True)
         self.pushButton_mark_speakers.setObjectName("pushButton_mark_speakers")
         self.widget_coder = QtWidgets.QWidget(parent=self.groupBox)
@@ -618,9 +618,9 @@ class Ui_Dialog_code_text(object):
         Dialog_code_text.setTabOrder(self.checkBox_search_case, self.checkBox_search_all_files)
         Dialog_code_text.setTabOrder(self.checkBox_search_all_files, self.pushButton_previous)
         Dialog_code_text.setTabOrder(self.pushButton_previous, self.pushButton_next)
-        Dialog_code_text.setTabOrder(self.pushButton_next, self.pushButton_edit)
-        Dialog_code_text.setTabOrder(self.pushButton_edit, self.pushButton_mark_speakers)
-        Dialog_code_text.setTabOrder(self.pushButton_mark_speakers, self.pushButton_undo_edit)
+        Dialog_code_text.setTabOrder(self.pushButton_next, self.pushButton_mark_speakers)
+        Dialog_code_text.setTabOrder(self.pushButton_mark_speakers, self.pushButton_edit)
+        Dialog_code_text.setTabOrder(self.pushButton_edit, self.pushButton_undo_edit)
         Dialog_code_text.setTabOrder(self.pushButton_undo_edit, self.comboBox_export)
         Dialog_code_text.setTabOrder(self.comboBox_export, self.pushButton_font)
         Dialog_code_text.setTabOrder(self.pushButton_font, self.pushButton_right_side_pane)
@@ -679,8 +679,7 @@ class Ui_Dialog_code_text(object):
 "Avoid selecting text to delete or paste over if the selected text is underlined:\n"
 "(coded - red, annotated - yellow, case-assigned - green)\n"
 "As all assigned positions may be incorrect. "))
-        self.pushButton_edit.setText(_translate("Dialog_code_text", "Edit\n"
-"text"))
+        self.pushButton_edit.setText(_translate("Dialog_code_text", "Edit text"))
         self.label_exports.setToolTip(_translate("Dialog_code_text", "Export"))
         self.comboBox_export.setToolTip(_translate("Dialog_code_text", "Export"))
         self.comboBox_export.setItemText(1, _translate("Dialog_code_text", "odt highlight"))
@@ -706,7 +705,8 @@ class Ui_Dialog_code_text(object):
 "The name must be at the start of a new line.\n"
 "Formatted like below for name detection.\n"
 "\"Name:\", \"{Name}, or \"[Name]\""))
-        self.pushButton_mark_speakers.setText(_translate("Dialog_code_text", "Mark speakers"))
+        self.pushButton_mark_speakers.setText(_translate("Dialog_code_text", "Mark\n"
+"speakers"))
         self.label_coder.setToolTip(_translate("Dialog_code_text", "Coder"))
         self.pushButton_coder.setToolTip(_translate("Dialog_code_text", "Coder visibility"))
         self.pushButton_coder.setText(_translate("Dialog_code_text", "..."))
