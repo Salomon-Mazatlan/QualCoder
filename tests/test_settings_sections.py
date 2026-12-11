@@ -6,7 +6,8 @@ import tempfile
 from unittest import TestCase
 from unittest.mock import patch
 
-from PyQt6 import QtGui, QtWidgets, sip
+from PyQt6 import QtCore, QtGui, QtWidgets, sip
+from PyQt6.QtTest import QTest
 
 from qualcoder.app import App
 from qualcoder.settings import AI_SECTION, SECTION_ICONS, DialogSettings
@@ -74,3 +75,26 @@ class TestSettingsSections(TestCase):
             self.assertTrue(dialog.ui.pushButton_ai_new_profile.isEnabled())
             dialog.ui.checkBox_AI_enable.setChecked(False)
             self.assertFalse(dialog.ui.pushButton_ai_new_profile.isEnabled())
+
+    def test_long_check_box_texts_wrap_and_toggle_their_box(self):
+        dialog = self._dialog()
+        box = dialog.ui.checkBox_backup_AV_files
+        text = dialog.ui.label_text_checkBox_backup_AV_files
+        self.assertTrue(text.wordWrap())
+        self.assertIs(text.buddy(), box)
+        self.assertEqual(box.accessibleName(), text.text())
+        dialog.ui.checkBox_auto_backup.setChecked(True)
+        was_checked = box.isChecked()
+        QTest.mouseClick(text, QtCore.Qt.MouseButton.LeftButton)
+        self.assertNotEqual(box.isChecked(), was_checked)
+        dialog.ui.checkBox_auto_backup.setChecked(False)
+        self.assertFalse(box.isEnabled())
+        self.assertFalse(text.isEnabled())
+        QTest.mouseClick(text, QtCore.Qt.MouseButton.LeftButton)
+        self.assertNotEqual(box.isChecked(), was_checked)
+
+    def test_form_labels_start_at_the_left_edge_of_their_card(self):
+        dialog = self._dialog()
+        for label in (dialog.ui.label_current_coder, dialog.ui.label_backups_to_keep, dialog.ui.label_14):
+            with self.subTest(label=label.objectName()):
+                self.assertTrue(label.alignment() & QtCore.Qt.AlignmentFlag.AlignLeft)

@@ -1,6 +1,7 @@
+from pathlib import Path
 from unittest import TestCase
 
-from PyQt6 import QtCore, QtWidgets
+from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtTest import QTest
 
 from qualcoder.ribbon_bar import COLLAPSED, COMPACT, FULL, RIGHT_MARGIN, RibbonBar
@@ -248,6 +249,74 @@ class TestRibbonBar(TestCase):
         RibbonBar(self.bar, (icon_bar,))
         self._open_dialog_on_press(button)
         self.assertFalse(button.isDown())
+
+    def test_fields_get_a_soft_border_and_check_boxes_rounded_corners(self):
+        check_box = QtWidgets.QCheckBox("Case sensitive", self.bar)
+        check_box.setGeometry(420, 56, 140, 24)
+        RibbonBar(self.bar)
+        self._show(1600)
+        style = self.bar.styleSheet()
+        self.assertIn("QGroupBox#groupBox QLineEdit {border: 1px solid", style)
+        self.assertIn("QGroupBox#groupBox QComboBox QLineEdit {border: none;", style)
+        self.assertIn("QGroupBox#groupBox QCheckBox::indicator {width:", style)
+        self.assertIn("border-radius: 4px", style.split("QCheckBox::indicator {", 1)[1].split("}", 1)[0])
+        check_mark = style.split("QCheckBox::indicator:checked {", 1)[1].split("url('", 1)[1].split("')", 1)[0]
+        self.assertTrue(Path(check_mark).is_file())
+        self.assertFalse(QtGui.QImage(check_mark).isNull())
+
+    def test_status_title_takes_a_larger_font_that_fits_its_height(self):
+        title = QtWidgets.QLabel("SQL reports", self.bar)
+        title.setProperty("role", "status_title")
+        title.setGeometry(420, 4, 300, 50)
+        self.status.setGeometry(420, 56, 120, 24)
+        RibbonBar(self.bar)
+        self._show(1600)
+        self.assertGreater(title.font().pointSizeF(), self.status.font().pointSizeF())
+        self.assertLessEqual(title.fontMetrics().height(), title.height())
+        self.assertTrue(title.isVisible())
+
+    def _options_group(self):
+        """Two labelled fields stacked in rows, with a column of check boxes to their right."""
+
+        rows = []
+        for row in range(3):
+            label = QtWidgets.QLabel(f"Option {row}", self.bar)
+            label.setGeometry(560, 4 + 26 * row, 80, 24)
+            field = QtWidgets.QLineEdit(self.bar)
+            field.setGeometry(642, 4 + 26 * row, 50, 24)
+            rows.append((label, field))
+        checks = []
+        for row in range(2):
+            check = QtWidgets.QCheckBox(f"Check {row}", self.bar)
+            check.setGeometry(696, 4 + 26 * row, 90, 24)
+            checks.append(check)
+        self._caption("label_group_options", "Options", 560, 226)
+        self.status.setGeometry(820, 30, 120, 24)
+        self._separator(800)
+        return rows, checks
+
+    def test_hidden_rows_leave_no_gap_above_the_others_of_their_column(self):
+        rows, checks = self._options_group()
+        RibbonBar(self.bar)
+        rows[0][0].hide()
+        rows[0][1].hide()
+        self._show(1600)
+        self.assertEqual(rows[0][0].y(), rows[1][0].y())
+        self.assertEqual(rows[1][0].y(), rows[1][1].y())
+        self.assertEqual(rows[2][0].y(), rows[2][1].y())
+        self.assertLess(rows[1][1].y(), rows[2][1].y())
+        self.assertEqual(4, checks[0].y())
+        self.assertGreater(checks[1].y(), checks[0].y())
+
+    def test_label_keeps_its_field_when_only_one_of_them_is_hidden(self):
+        rows, checks = self._options_group()
+        RibbonBar(self.bar)
+        self._show(1600)
+        designer = [(label.y(), field.y()) for label, field in rows]
+        rows[0][1].hide()
+        self._show(1600)
+        self.assertEqual(designer[1], (rows[1][0].y(), rows[1][1].y()))
+        self.assertEqual(designer[2], (rows[2][0].y(), rows[2][1].y()))
 
     def test_icon_bar_gets_the_flat_buttons_of_the_ribbon_without_its_frame(self):
         icon_bar = QtWidgets.QGroupBox(self.host)
