@@ -14,6 +14,7 @@ class Ui_Dialog_manage_files(object):
         Dialog_manage_files.setObjectName("Dialog_manage_files")
         Dialog_manage_files.resize(901, 538)
         self.gridLayout = QtWidgets.QGridLayout(Dialog_manage_files)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.groupBox = QtWidgets.QGroupBox(parent=Dialog_manage_files)
         self.groupBox.setMinimumSize(QtCore.QSize(0, 102))

@@ -40,7 +40,8 @@ from .case_file_manager import DialogCaseFileManager
 from .confirm_delete import DialogConfirmDelete
 from .GUI.ui_dialog_cases import Ui_Dialog_cases
 from .context_help import open_module_help
-from .helpers import Message, ExportDirectoryPathDialog, select_file_to_open
+from .helpers import Message, ExportDirectoryPathDialog, hide_collapsed_end_panes, select_file_to_open, \
+    set_splitter_sizes
 
 from .memo import DialogMemo
 from .ribbon_bar import RibbonBar
@@ -124,7 +125,8 @@ class DialogCases(QtWidgets.QDialog):
         self.fill_table()
         # Initial resize of table columns
         self.ui.tableWidget.resizeColumnsToContents()
-        self.ui.splitter.setSizes([1, 0])
+        set_splitter_sizes(self.ui.splitter, [1, 0])
+        self.ui.splitter.splitterMoved.connect(lambda: hide_collapsed_end_panes(self.ui.splitter))
         self.eventFilterTT = ToolTipEventFilter()
         self.ui.textBrowser.installEventFilter(self.eventFilterTT)
         if getattr(self.app, "project_events", None) is not None:
@@ -268,7 +270,7 @@ class DialogCases(QtWidgets.QDialog):
         i = len(set(ix))
         if i > 1:
             self.ui.textBrowser.clear()
-            self.ui.splitter.setSizes([100, 0])
+            set_splitter_sizes(self.ui.splitter, [100, 0])
         return i
 
     def export_attributes(self):
@@ -923,7 +925,7 @@ class DialogCases(QtWidgets.QDialog):
         if action is None:
             return
         if action == action_view_case:
-            self.ui.splitter.setSizes([1, 1])
+            set_splitter_sizes(self.ui.splitter, [1, 1])
             self.view_case_files()
             return
         if action == action_asc:

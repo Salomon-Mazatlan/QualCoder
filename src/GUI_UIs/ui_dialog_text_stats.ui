@@ -17,6 +17,18 @@
    <string>Lexicometry (text statistics)</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout_main">
+   <property name="leftMargin">
+    <number>0</number>
+   </property>
+   <property name="topMargin">
+    <number>0</number>
+   </property>
+   <property name="rightMargin">
+    <number>0</number>
+   </property>
+   <property name="bottomMargin">
+    <number>0</number>
+   </property>
    <item>
     <widget class="QTabWidget" name="tabWidget">
      <property name="currentIndex">
@@ -27,6 +39,18 @@
        <string>Corpus</string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_corpus">
+       <property name="leftMargin">
+        <number>4</number>
+       </property>
+       <property name="topMargin">
+        <number>4</number>
+       </property>
+       <property name="rightMargin">
+        <number>4</number>
+       </property>
+       <property name="bottomMargin">
+        <number>4</number>
+       </property>
        <item>
         <widget class="QGroupBox" name="groupBox_corpus">
          <property name="title">
@@ -442,6 +466,18 @@ Whole documents if all codes are selected, otherwise the coded texts of the sele
          </string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_stats">
+       <property name="leftMargin">
+        <number>4</number>
+       </property>
+       <property name="topMargin">
+        <number>4</number>
+       </property>
+       <property name="rightMargin">
+        <number>4</number>
+       </property>
+       <property name="bottomMargin">
+        <number>4</number>
+       </property>
        <item>
         <widget class="QGroupBox" name="groupBox_stats">
          <property name="title">
@@ -762,6 +798,18 @@ Node colours = detected communities.
              </string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_similarity">
+       <property name="leftMargin">
+        <number>4</number>
+       </property>
+       <property name="topMargin">
+        <number>4</number>
+       </property>
+       <property name="rightMargin">
+        <number>4</number>
+       </property>
+       <property name="bottomMargin">
+        <number>4</number>
+       </property>
        <item>
         <widget class="QGroupBox" name="groupBox_sim">
          <property name="title">
@@ -1228,6 +1276,18 @@ The factor map on axes 1 x 2 shows which forms are characteristic of which colum
 Blue points = forms. Red points = columns. Point size = frequency.</string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_ca">
+       <property name="leftMargin">
+        <number>4</number>
+       </property>
+       <property name="topMargin">
+        <number>4</number>
+       </property>
+       <property name="rightMargin">
+        <number>4</number>
+       </property>
+       <property name="bottomMargin">
+        <number>4</number>
+       </property>
        <item>
         <widget class="QGroupBox" name="groupBox_ca">
          <property name="title">
@@ -1630,6 +1690,18 @@ window</string>
          </string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_reinert">
+       <property name="leftMargin">
+        <number>4</number>
+       </property>
+       <property name="topMargin">
+        <number>4</number>
+       </property>
+       <property name="rightMargin">
+        <number>4</number>
+       </property>
+       <property name="bottomMargin">
+        <number>4</number>
+       </property>
        <item>
         <widget class="QGroupBox" name="groupBox_reinert">
          <property name="title">
@@ -2210,6 +2282,18 @@ window</string>
          </string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_bertopic">
+       <property name="leftMargin">
+        <number>4</number>
+       </property>
+       <property name="topMargin">
+        <number>4</number>
+       </property>
+       <property name="rightMargin">
+        <number>4</number>
+       </property>
+       <property name="bottomMargin">
+        <number>4</number>
+       </property>
        <item>
         <widget class="QGroupBox" name="groupBox_bertopic">
          <property name="title">

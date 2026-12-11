@@ -14,6 +14,7 @@ class Ui_Dialog_code_av(object):
         Dialog_code_av.setObjectName("Dialog_code_av")
         Dialog_code_av.resize(1400, 820)
         self.gridLayout = QtWidgets.QGridLayout(Dialog_code_av)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.splitter_2 = QtWidgets.QSplitter(parent=Dialog_code_av)
         self.splitter_2.setOrientation(QtCore.Qt.Orientation.Horizontal)

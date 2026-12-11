@@ -239,7 +239,7 @@
                    <string>Current coder</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>lineEdit_coderName</cstring>
@@ -339,7 +339,7 @@
                    <string>Language</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_language</cstring>
@@ -391,7 +391,7 @@ language = it</string>
                    <string>Default project folder</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                  </widget>
                 </item>
@@ -435,14 +435,37 @@ language = it</string>
                  </layout>
                 </item>
                 <item row="3" column="0" colspan="2">
-                 <widget class="QCheckBox" name="checkBox">
-                  <property name="toolTip">
-                   <string>Show the identifying numbers for files, cases, codes, et cetera.</string>
+                 <layout class="QHBoxLayout" name="horizontalLayout_checkBox" stretch="0,1">
+                  <property name="spacing">
+                   <number>6</number>
                   </property>
-                  <property name="text">
-                   <string>Show identifying numbers for files, cases and codes</string>
-                  </property>
-                 </widget>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QCheckBox" name="checkBox">
+                    <property name="toolTip">
+                     <string>Show the identifying numbers for files, cases, codes, et cetera.</string>
+                    </property>
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="accessibleName">
+                     <string>Show identifying numbers for files, cases and codes</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QLabel" name="label_text_checkBox">
+                    <property name="text">
+                     <string>Show identifying numbers for files, cases and codes</string>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="buddy">
+                     <cstring>checkBox</cstring>
+                    </property>
+                   </widget>
+                  </item>
+                 </layout>
                 </item>
                </layout>
               </widget>
@@ -574,7 +597,7 @@ language = it</string>
                    <string>General font and size</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>fontComboBox</cstring>
@@ -657,7 +680,7 @@ language = it</string>
                    <string>Font size for codes tree</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_codetreefontsize</cstring>
@@ -730,7 +753,7 @@ language = it</string>
                    <string>Font size for documents</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_docfontsize</cstring>
@@ -843,7 +866,7 @@ language = it</string>
                    <string>Style</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_style</cstring>
@@ -889,7 +912,7 @@ language = it</string>
                    <string>Main tabs</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_main_tabs</cstring>
@@ -1056,7 +1079,7 @@ language = it</string>
                    <string>Code highlight style</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_code_highlight_style</cstring>
@@ -1109,11 +1132,34 @@ language = it</string>
                  </layout>
                 </item>
                 <item row="2" column="0" colspan="2">
-                 <widget class="QCheckBox" name="checkBox_code_stripes">
-                  <property name="text">
-                   <string>Codes stripe view</string>
+                 <layout class="QHBoxLayout" name="horizontalLayout_checkBox_code_stripes" stretch="0,1">
+                  <property name="spacing">
+                   <number>6</number>
                   </property>
-                 </widget>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QCheckBox" name="checkBox_code_stripes">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="accessibleName">
+                     <string>Codes stripe view</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QLabel" name="label_text_checkBox_code_stripes">
+                    <property name="text">
+                     <string>Codes stripe view</string>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="buddy">
+                     <cstring>checkBox_code_stripes</cstring>
+                    </property>
+                   </widget>
+                  </item>
+                 </layout>
                 </item>
                </layout>
               </widget>
@@ -1161,7 +1207,7 @@ language = it</string>
                    <string>Characters before and after</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_surrounding_chars</cstring>
@@ -1219,7 +1265,7 @@ language = it</string>
                    <string>Text context, coded text style</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_text_style</cstring>
@@ -1402,7 +1448,7 @@ language = it</string>
                    <string>Time format</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_timestamp</cstring>
@@ -1448,7 +1494,7 @@ language = it</string>
                    <string>Speaker format</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_speaker</cstring>
@@ -1623,25 +1669,72 @@ language = it</string>
                  </widget>
                 </item>
                 <item row="2" column="0" colspan="2">
-                 <widget class="QCheckBox" name="checkBox_auto_backup">
-                  <property name="text">
-                   <string>Backup project folder every time project is opened</string>
+                 <layout class="QHBoxLayout" name="horizontalLayout_checkBox_auto_backup" stretch="0,1">
+                  <property name="spacing">
+                   <number>6</number>
                   </property>
-                  <property name="checked">
-                   <bool>true</bool>
-                  </property>
-                 </widget>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QCheckBox" name="checkBox_auto_backup">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="checked">
+                     <bool>true</bool>
+                    </property>
+                    <property name="accessibleName">
+                     <string>Backup project folder every time project is opened</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QLabel" name="label_text_checkBox_auto_backup">
+                    <property name="text">
+                     <string>Backup project folder every time project is opened</string>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="buddy">
+                     <cstring>checkBox_auto_backup</cstring>
+                    </property>
+                   </widget>
+                  </item>
+                 </layout>
                 </item>
                 <item row="3" column="0" colspan="2">
-                 <widget class="QCheckBox" name="checkBox_backup_AV_files">
-                  <property name="text">
-                   <string>Backup video and audio files. Uncheck to speed up backups.
+                 <layout class="QHBoxLayout" name="horizontalLayout_checkBox_backup_AV_files" stretch="0,1">
+                  <property name="spacing">
+                   <number>6</number>
+                  </property>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QCheckBox" name="checkBox_backup_AV_files">
+                    <property name="text">
+                     <string/>
+                    </property>
+                    <property name="checked">
+                     <bool>true</bool>
+                    </property>
+                    <property name="accessibleName">
+                     <string>Backup video and audio files. Uncheck to speed up backups.
 Not recommended unless you have many large files slowing the backup.</string>
-                  </property>
-                  <property name="checked">
-                   <bool>true</bool>
-                  </property>
-                 </widget>
+                    </property>
+                   </widget>
+                  </item>
+                  <item alignment="Qt::AlignmentFlag::AlignTop">
+                   <widget class="QLabel" name="label_text_checkBox_backup_AV_files">
+                    <property name="text">
+                     <string>Backup video and audio files. Uncheck to speed up backups.
+Not recommended unless you have many large files slowing the backup.</string>
+                    </property>
+                    <property name="wordWrap">
+                     <bool>true</bool>
+                    </property>
+                    <property name="buddy">
+                     <cstring>checkBox_backup_AV_files</cstring>
+                    </property>
+                   </widget>
+                  </item>
+                 </layout>
                 </item>
                 <item row="4" column="0">
                  <widget class="QLabel" name="label_backups_to_keep">
@@ -1649,7 +1742,7 @@ Not recommended unless you have many large files slowing the backup.</string>
                    <string>Backups to keep</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_backups</cstring>
@@ -1904,7 +1997,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>AI profile</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_ai_profile</cstring>
@@ -1967,7 +2060,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Description</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTop|Qt::AlignmentFlag::AlignTrailing</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignTop</set>
                   </property>
                  </widget>
                 </item>
@@ -1987,7 +2080,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Get access</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                  </widget>
                 </item>
@@ -2010,7 +2103,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>API key</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>lineEdit_ai_api_key</cstring>
@@ -2050,7 +2143,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Authentication</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                  </widget>
                 </item>
@@ -2097,7 +2190,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Permissions</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_ai_permissions</cstring>
@@ -2233,7 +2326,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Large model</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_AI_model_large</cstring>
@@ -2276,7 +2369,7 @@ This is an experimental feature. Use it with care.</string>
                      <string>Context window</string>
                     </property>
                     <property name="alignment">
-                     <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                     <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                     </property>
                    </widget>
                   </item>
@@ -2317,7 +2410,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Fast model</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>comboBox_AI_model_fast</cstring>
@@ -2357,7 +2450,7 @@ This is an experimental feature. Use it with care.</string>
                      <string>Context window</string>
                     </property>
                     <property name="alignment">
-                     <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                     <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                     </property>
                    </widget>
                   </item>
@@ -2398,7 +2491,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Temperature</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>lineEdit_ai_temperature</cstring>
@@ -2438,7 +2531,7 @@ This is an experimental feature. Use it with care.</string>
                      <string>Top p</string>
                     </property>
                     <property name="alignment">
-                     <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                     <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                     </property>
                    </widget>
                   </item>
@@ -2467,7 +2560,7 @@ This is an experimental feature. Use it with care.</string>
                      <string>Reasoning</string>
                     </property>
                     <property name="alignment">
-                     <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                     <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                     </property>
                    </widget>
                   </item>
@@ -2505,7 +2598,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>API base URL</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>lineEdit_ai_api_base</cstring>
@@ -2521,7 +2614,7 @@ This is an experimental feature. Use it with care.</string>
                    <string>Language</string>
                   </property>
                   <property name="alignment">
-                   <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
+                   <set>Qt::AlignmentFlag::AlignLeading|Qt::AlignmentFlag::AlignLeft|Qt::AlignmentFlag::AlignVCenter</set>
                   </property>
                   <property name="buddy">
                    <cstring>lineEdit_AI_language</cstring>

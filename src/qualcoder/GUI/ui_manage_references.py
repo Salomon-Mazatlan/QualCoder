@@ -14,6 +14,7 @@ class Ui_Dialog_manage_references(object):
         Dialog_manage_references.setObjectName("Dialog_manage_references")
         Dialog_manage_references.resize(899, 491)
         self.gridLayout = QtWidgets.QGridLayout(Dialog_manage_references)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.label_2 = QtWidgets.QLabel(parent=Dialog_manage_references)
         self.label_2.setMinimumSize(QtCore.QSize(0, 30))

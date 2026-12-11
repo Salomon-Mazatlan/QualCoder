@@ -14,6 +14,7 @@ class Ui_Dialog_manage_attributes(object):
         Dialog_manage_attributes.setObjectName("Dialog_manage_attributes")
         Dialog_manage_attributes.resize(500, 500)
         self.gridLayout = QtWidgets.QGridLayout(Dialog_manage_attributes)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.groupBox = QtWidgets.QGroupBox(parent=Dialog_manage_attributes)
         self.groupBox.setMinimumSize(QtCore.QSize(0, 102))

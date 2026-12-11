@@ -14,6 +14,7 @@ class Ui_Dialog_code_colors(object):
         Dialog_code_colors.setObjectName("Dialog_code_colors")
         Dialog_code_colors.resize(950, 663)
         self.gridLayout = QtWidgets.QGridLayout(Dialog_code_colors)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.groupBox_2 = QtWidgets.QGroupBox(parent=Dialog_code_colors)
         self.groupBox_2.setMinimumSize(QtCore.QSize(0, 102))

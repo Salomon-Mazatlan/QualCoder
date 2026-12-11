@@ -14,6 +14,7 @@ class Ui_DialogOrganiser(object):
         DialogOrganiser.setObjectName("DialogOrganiser")
         DialogOrganiser.resize(1024, 600)
         self.gridLayout = QtWidgets.QGridLayout(DialogOrganiser)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.groupBox_header = QtWidgets.QGroupBox(parent=DialogOrganiser)
         self.groupBox_header.setMinimumSize(QtCore.QSize(0, 102))

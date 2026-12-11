@@ -21,12 +21,21 @@ https://qualcoder-org.github.io
 https://qualcoder.org/
 """
 
+import functools
+import tempfile
+from pathlib import Path
+
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 REFERENCE_POINT_SIZE = 12  # Font size the .ui is drawn for
 CAPTION_PREFIX = "label_group_"  # objectName prefix of the group title labels
 CAPTION_FONT_RATIO = 0.8
 RIGHT_MARGIN = 6
+ROW_HEIGHT = 24  # Height of one row of small widgets in the .ui
+ATTACHED_GAP = 3  # A label at most this far from the widget on its right belongs to it
+TITLE_ROLE = "status_title"  # Value of the dynamic property "role" of a status label shown as the title
+TITLE_MAX_FONT_RATIO = 1.6
+CHECK_BOX_RATIO = 1.15  # Size in pixels of a check box per point of the font
 STATUS_GAP = 14
 PANEL_PADDING = 6
 FULL, COMPACT, COLLAPSED = "full", "compact", "collapsed"
@@ -67,9 +76,11 @@ def card_rules(point_size):
     """Style sheet rules of the cards and their titles, for the font size of the dialog."""
 
     colours = card_colours()
+    text, window, card = _theme_colours()
     return (f"QFrame[card=\"true\"] {{background: {colours['card']}; border: 1px solid {colours['border']};"
             " border-radius: 6px;}"
-            f"QLabel[role=\"card_title\"] {{font-size: {point_size + 1}pt; font-weight: 600;}}")
+            f"QLabel[role=\"card_title\"] {{font-size: {point_size + 1}pt; font-weight: 600;}}"
+            ) + _field_rules("QFrame[card=\"true\"]", text, card, point_size)
 
 
 def _button_rules(parent_selector, text, background):
@@ -84,13 +95,68 @@ def _button_rules(parent_selector, text, background):
     )
 
 
-def _frame_and_button_rules(frame_selector, text, background):
-    """Style of the bar or of a drop-down panel and its flat buttons, for the colours of the theme."""
+@functools.lru_cache(maxsize=None)
+def _check_mark_folder():
+    """Folder for the check mark images of this run, removed when QualCoder closes."""
+
+    return tempfile.TemporaryDirectory(prefix="qualcoder_")
+
+
+@functools.lru_cache(maxsize=None)
+def _check_mark_file(colour):
+    """Path of a check mark image in the given colour, with a sharper copy for high resolution screens."""
+
+    folder = Path(_check_mark_folder().name)
+    for scale, suffix in ((1, ""), (2, "@2x")):
+        size = 16 * scale
+        image = QtGui.QImage(size, size, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(image)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        pen = QtGui.QPen(QtGui.QColor(colour), 2 * scale, QtCore.Qt.PenStyle.SolidLine,
+                         QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(3.5 * scale, 8.5 * scale),
+                                              QtCore.QPointF(6.5 * scale, 11.5 * scale),
+                                              QtCore.QPointF(12.5 * scale, 4.5 * scale)]))
+        painter.end()
+        image.save(str(folder / f"check_{colour.lstrip('#')}{suffix}.png"))
+    return (folder / f"check_{colour.lstrip('#')}.png").as_posix()
+
+
+def _field_rules(parent_selector, text, background, point_size):
+    """Soft rounded border for the text fields and rounded check boxes under a selector, for the theme colours."""
+
+    palette = QtWidgets.QApplication.palette()
+    base = palette.color(QtGui.QPalette.ColorRole.Base).name()
+    highlight = palette.color(QtGui.QPalette.ColorRole.Highlight).name()
+    check_mark = _check_mark_file(palette.color(QtGui.QPalette.ColorRole.HighlightedText).name())
+    disabled_mark = _check_mark_file(base)
+    field = f"{parent_selector} QLineEdit"
+    box = f"{parent_selector} QCheckBox::indicator"
+    size = max(12, round(point_size * CHECK_BOX_RATIO))
+    return (f"{field} {{border: 1px solid {_blend(text, background, 0.22)}; border-radius: 4px; padding: 1px 3px;"
+            f" background: {base};}}"
+            f"{field}:focus {{border-color: {_blend(text, background, 0.55)};}}"
+            # The field inside an editable list keeps the look of the list
+            f"{parent_selector} QComboBox QLineEdit {{border: none; padding: 0px; background: transparent;}}"
+            f"{box} {{width: {size}px; height: {size}px; border: 1px solid {_blend(text, background, 0.4)};"
+            f" border-radius: 4px; background: {base};}}"
+            f"{box}:hover {{border-color: {_blend(text, background, 0.7)};}}"
+            f"{box}:checked {{background: {highlight}; border-color: {highlight}; image: url('{check_mark}');}}"
+            f"{box}:disabled {{background: {_blend(text, background, 0.06)};"
+            f" border-color: {_blend(text, background, 0.2)};}}"
+            f"{box}:checked:disabled {{background: {_blend(text, background, 0.3)}; border-color: transparent;"
+            f" image: url('{disabled_mark}');}}")
+
+
+def _frame_and_button_rules(frame_selector, text, background, point_size):
+    """Style of the bar or of a drop-down panel, its flat buttons and its fields, for the colours of the theme."""
 
     return (
         f"{frame_selector} {{background: {background.name()}; border: 1px solid {_blend(text, background, 0.25)};"
         " border-radius: 6px;}"
-    ) + _button_rules(frame_selector, text, background)
+    ) + _button_rules(frame_selector, text, background) + _field_rules(frame_selector, text, background, point_size)
 
 
 def _kind_of(widget):
@@ -251,6 +317,8 @@ class RibbonBar(QtCore.QObject):
     - Vertical Line: separates two groups.
     - QLabel named label_group_*: title of the group above it.
     - QLabel without title after the last separator: status text, shown in the space left over.
+      With the dynamic property role = "status_title" it is the title of the dialog, in a larger font
+      that fills the height drawn for it.
     This class moves and sizes those widgets for the font in use. When the ribbon does not fit, groups lose the
     text of their small buttons from right to left, then collapse into one button that opens the group below it.
     Groups with a text field or a toggle button are the last ones to collapse.
@@ -270,6 +338,7 @@ class RibbonBar(QtCore.QObject):
         self._scale = 1.0
         self._caption_font = QtGui.QFont()
         self._caption_style = ""
+        self._title_styles = {}
         self._bar_style = ""
         self._panel_style = ""
         self._busy = False
@@ -327,21 +396,46 @@ class RibbonBar(QtCore.QObject):
         self._caption_font = QtGui.QFont(font)
         self._caption_font.setPointSize(caption_points)
         text, window, background = _theme_colours()
-        bar_style = _frame_and_button_rules(f"QGroupBox#{self.bar.objectName()}", text, background)
+        point_size = font.pointSizeF() if font.pointSizeF() > 0 else REFERENCE_POINT_SIZE
+        bar_style = _frame_and_button_rules(f"QGroupBox#{self.bar.objectName()}", text, background, point_size)
         if bar_style != self._bar_style:
             self._bar_style = bar_style
             self.bar.setStyleSheet(bar_style)
-        self._panel_style = _frame_and_button_rules("QFrame#ribbon_group_panel", text, background)
+        self._panel_style = _frame_and_button_rules("QFrame#ribbon_group_panel", text, background, point_size)
         for icon_bar in self.icon_bars:
             icon_bar_style = _button_rules(f"#{icon_bar.objectName()}", text, window)
             if icon_bar.styleSheet() != icon_bar_style:
                 icon_bar.setStyleSheet(icon_bar_style)
         caption_style = f"font-size: {caption_points}pt; color: {_blend(text, background, 0.65)};"
+        self._style_titles(font)
         if caption_style != self._caption_style:
             self._caption_style = caption_style
             for group in self.groups:
                 if group.caption is not None:
                     group.caption.widget.setStyleSheet(caption_style)
+
+    def _style_titles(self, font):
+        """Largest font, up to TITLE_MAX_FONT_RATIO times the bar font, whose line fits the height of each title."""
+
+        base_points = font.pointSizeF() if font.pointSizeF() > 0 else REFERENCE_POINT_SIZE
+        for group in self.groups:
+            for item in group.items:
+                if item.kind != "text" or item.widget.property("role") != TITLE_ROLE:
+                    continue
+                height = self._scaled(item.rect.height())
+                title_font = QtGui.QFont(font)
+                title_font.setWeight(QtGui.QFont.Weight.DemiBold)
+                points = base_points * TITLE_MAX_FONT_RATIO
+                while points > base_points:
+                    title_font.setPointSizeF(points)
+                    if QtGui.QFontMetrics(title_font).height() <= height:
+                        break
+                    points -= 0.5
+                style = f"font-size: {max(points, base_points):.1f}pt; font-weight: 600;"
+                if self._title_styles.get(item) != style:
+                    self._title_styles[item] = style
+                    item.widget.setStyleSheet(style)
+                    item.widget.ensurePolished()
 
     def _scaled(self, value):
         return round(value * self._scale)
@@ -363,8 +457,10 @@ class RibbonBar(QtCore.QObject):
         if item.kind in ("text", "field"):
             width = round(item.rect.width() * (1 + (self._scale - 1) / 2))
             if item.kind == "text" and not item.widget.wordWrap():
-                # A label in one line is never narrower than its text
-                width = max(width, max(metrics.horizontalAdvance(line) for line in item.widget.text().split("\n")) + 2)
+                # A label in one line is never narrower than its text, in its own font
+                label_metrics = item.widget.fontMetrics()
+                width = max(width, max(label_metrics.horizontalAdvance(line)
+                                       for line in item.widget.text().split("\n")) + 2)
             return width
         return item.rect.width()
 
@@ -412,15 +508,50 @@ class RibbonBar(QtCore.QObject):
                         left = max(left, lefts[other] + widths[other] + designer_x - other_right)
             for item in column:
                 lefts[item] = left
+        tops = self._packed_tops(items)
         rects = {}
         for item in items:
             height = min(self._scaled(item.rect.height()), item.widget.maximumHeight())
-            top = self._scaled(item.rect.y())
+            top = self._scaled(tops[item])
             if item.kind == "icon":
                 height = item.rect.height()
             top += (self._scaled(item.rect.height()) - height) // 2
             rects[item] = QtCore.QRect(lefts[item], top, widths[item], height)
         return rects, max(lefts[item] + widths[item] for item in items)
+
+    def _packed_tops(self, items):
+        """Designer top of each item, moved up into the rows that hidden widgets of its column leave empty.
+
+        A label and the widget right next to it move together, or both keep their row.
+        """
+
+        tops = {item: item.rect.y() for item in items}
+        group = next((group for group in self.groups if items[0] in group.items), None)
+        if group is None:
+            return tops
+        columns = {}
+        for item in group.items:
+            columns.setdefault(item.rect.x(), []).append(item)
+        for column in columns.values():
+            if any(item.rect.height() > ROW_HEIGHT for item in column):
+                continue
+            slots = sorted(item.rect.y() for item in column)
+            shown = sorted((item for item in column if item in tops), key=lambda item: item.rect.y())
+            for slot, item in zip(slots, shown):
+                tops[item] = slot
+        changed = True
+        while changed:
+            changed = False
+            for item in items:
+                for other in items:
+                    attached = (other.rect.y() == item.rect.y()
+                                and 0 <= other.rect.x() - (item.rect.x() + item.rect.width()) <= ATTACHED_GAP)
+                    if attached and tops[item] - item.rect.y() != tops[other] - other.rect.y():
+                        for column_item in columns[item.rect.x()] + columns[other.rect.x()]:
+                            if column_item in tops:
+                                tops[column_item] = column_item.rect.y()
+                        changed = True
+        return tops
 
     def _group_width(self, group):
         if group.state == COLLAPSED:

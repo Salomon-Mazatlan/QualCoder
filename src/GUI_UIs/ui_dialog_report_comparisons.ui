@@ -17,6 +17,18 @@
    <string>Coder Comparisons</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
+   <property name="leftMargin">
+    <number>0</number>
+   </property>
+   <property name="topMargin">
+    <number>0</number>
+   </property>
+   <property name="rightMargin">
+    <number>0</number>
+   </property>
+   <property name="bottomMargin">
+    <number>0</number>
+   </property>
    <item>
     <widget class="QGroupBox" name="groupBox">
      <property name="minimumSize">
@@ -69,8 +81,11 @@
         <x>495</x>
         <y>4</y>
         <width>420</width>
-        <height>24</height>
+        <height>26</height>
        </rect>
+      </property>
+      <property name="role" stdset="0">
+       <string notr="true">status_title</string>
       </property>
       <property name="text">
        <string>Coder comparisons - text files</string>
@@ -325,16 +340,16 @@ comparison</string>
      </property>
      <layout class="QGridLayout" name="gridLayout">
       <property name="leftMargin">
-       <number>1</number>
+       <number>0</number>
       </property>
       <property name="topMargin">
-       <number>1</number>
+       <number>0</number>
       </property>
       <property name="rightMargin">
-       <number>1</number>
+       <number>0</number>
       </property>
       <property name="bottomMargin">
-       <number>1</number>
+       <number>0</number>
       </property>
       <property name="verticalSpacing">
        <number>2</number>

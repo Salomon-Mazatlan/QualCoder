@@ -14,6 +14,7 @@ class Ui_DialogGraph(object):
         DialogGraph.setObjectName("DialogGraph")
         DialogGraph.resize(1024, 600)
         self.gridLayout = QtWidgets.QGridLayout(DialogGraph)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.graphicsView = QtWidgets.QGraphicsView(parent=DialogGraph)
         self.graphicsView.setLayoutDirection(QtCore.Qt.LayoutDirection.RightToLeft)

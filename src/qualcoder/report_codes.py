@@ -50,7 +50,7 @@ from .confirm_delete import DialogConfirmDelete
 from .GUI.ui_dialog_report_codings import Ui_Dialog_reportCodings
 from .helpers import Message, msecs_to_hours_mins_secs, DialogCodeInImage, DialogCodeInAV, DialogCodeInText, \
     ExportDirectoryPathDialog, init_persistent_tree_header, restore_persistent_tree_widths, \
-    doc_end_position, doc_position_from_index, select_file_to_save
+    doc_end_position, doc_position_from_index, select_file_to_save, set_splitter_sizes, hide_collapsed_end_panes
 from .irastats.corpus import iramuteq_token as _iramuteq_token  # shared with the IRaMuTeQ export of irastats
 from .memo import DialogMemo
 from .report_attributes import DialogSelectAttributeParameters
@@ -235,12 +235,12 @@ class DialogReportCodes(QtWidgets.QDialog):
         self.ui.textEdit.customContextMenuRequested.connect(self.text_edit_menu)
         self.ui.pushButton_export_matrix.clicked.connect(self.export_matrix)
         self.ribbon = RibbonBar(self.ui.groupBox)
-        self.ui.splitter.setSizes([100, 200, 0])
+        set_splitter_sizes(self.ui.splitter, [100, 200, 0])
         try:
             s0 = int(self.app.settings['dialogreportcodes_splitter0'])
             s1 = int(self.app.settings['dialogreportcodes_splitter1'])
             if s0 > 10 and s1 > 10:
-                self.ui.splitter.setSizes([s0, s1, 0])
+                set_splitter_sizes(self.ui.splitter, [s0, s1, 0])
             v0 = int(self.app.settings['dialogreportcodes_splitter_v0'])
             if v0 < 10:
                 v0 = 10
@@ -254,6 +254,7 @@ class DialogReportCodes(QtWidgets.QDialog):
         except KeyError:
             pass
         self.ui.splitter.splitterMoved.connect(self.splitter_sizes)
+        self.ui.splitter.splitterMoved.connect(lambda: hide_collapsed_end_panes(self.ui.splitter))
         self.ui.splitter_vert.splitterMoved.connect(self.splitter_sizes)
         self.get_files_and_cases()
         self.ui.listWidget_files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -1475,7 +1476,7 @@ class DialogReportCodes(QtWidgets.QDialog):
         self.ui.tableWidget.setRowCount(0)
         self.ui.checkBox_matrix_transpose.setChecked(False)
         self.ui.comboBox_matrix.setCurrentIndex(0)
-        self.ui.splitter.setSizes([200, 400, 0])
+        set_splitter_sizes(self.ui.splitter, [200, 400, 0])
         self.ui.listWidget_cases.clearSelection()
         self.ui.listWidget_files.clearSelection()
         self.ui.textEdit.clear()
@@ -1524,7 +1525,7 @@ class DialogReportCodes(QtWidgets.QDialog):
         self.ui.tableWidget.setRowCount(0)
         self.ui.checkBox_matrix_transpose.setChecked(False)
         self.ui.comboBox_matrix.setCurrentIndex(0)
-        self.ui.splitter.setSizes([200, 400, 0])
+        set_splitter_sizes(self.ui.splitter, [200, 400, 0])
 
         # Get variables for search: search text, coders, codes, files,cases, attributes
         coder = self.ui.comboBox_coders.currentText()
@@ -1602,7 +1603,7 @@ class DialogReportCodes(QtWidgets.QDialog):
         self.attribute_case_ids = []
         self.attributes_msg = ""
         self.ui.pushButton_attributeselect.setToolTip(_("Attributes"))
-        self.ui.splitter.setSizes([300, 300, 0])
+        set_splitter_sizes(self.ui.splitter, [300, 300, 0])
         # Remove any selected case or file ids
         self.file_ids_string = ""
         for i in range(self.ui.listWidget_files.count()):
@@ -2576,12 +2577,12 @@ class DialogReportCodes(QtWidgets.QDialog):
         matrix_key = self.ui.comboBox_matrix.currentData()  # canonical key, translation-safe
 
         if matrix_key in (None, ""):
-            self.ui.splitter.setSizes([200, 400, 0])
+            set_splitter_sizes(self.ui.splitter, [200, 400, 0])
             return
         # Categories by case, Top categories by case, Codes by case
         if self.case_ids_string == "" and matrix_key in ("top_cat_case", "cat_case", "codes_case"):
             Message(self.app, _("No case matrix"), _("Cases not selected")).exec()
-            self.ui.splitter.setSizes([200, 400, 0])
+            set_splitter_sizes(self.ui.splitter, [200, 400, 0])
             return
         if self.case_ids_string != "" and matrix_key == "top_cat_case":
             self.matrix_by_top_categories(self.results, self.case_ids_string, "case")
@@ -2608,7 +2609,7 @@ class DialogReportCodes(QtWidgets.QDialog):
         if self.case_ids_string != "" and matrix_key == "codes_file":
             file_results, file_ids = self._case_results_as_file_results()
             self.matrix_by_codes(file_results, file_ids)
-        self.ui.splitter.setSizes([100, 100, 500])
+        set_splitter_sizes(self.ui.splitter, [100, 100, 500])
 
     def _case_results_as_file_results(self) -> tuple[list[dict[str, Any]], str]:
         """ Copy of case results labelled by file, for the file matrices of selected cases.

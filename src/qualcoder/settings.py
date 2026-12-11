@@ -369,11 +369,14 @@ class DialogSettings(QtWidgets.QDialog):
             f"QLabel[role=\"about\"] {{{about_style}}}"
             f"QLabel[role=\"field\"] {{border: 1px solid {colours['border']}; border-radius: 4px; padding: 3px 6px;}}")
         self.ui.label_restart_note.setStyleSheet(about_style)
+        self._link_check_boxes_to_their_texts()
+        self._fit_sidebar_to_section_names()
         if point_size > 12:
             # A larger font gets a larger window, within the screen
             available = self.screen().availableGeometry()
             self.resize(min(round(self.width() * point_size / 12), available.width() - 40),
                         min(round(self.height() * point_size / 12), available.height() - 60))
+        self._widen_to_fit_the_pages()
 
     def _show_advanced_options_arrow(self, expanded):
         """Arrow of the advanced options button: down to open, up to close."""
@@ -515,7 +518,47 @@ class DialogSettings(QtWidgets.QDialog):
         with QtCore.QSignalBlocker(self.ui.comboBox_language):
             self.populate_language_combo(preferred_language)
 
+    def _link_check_boxes_to_their_texts(self):
+        """Clicking the wrapped text of a check box toggles it, and the text is greyed out with it."""
+
+        self.check_box_texts = {}
+        self.ensurePolished()
+        for label in self.findChildren(QtWidgets.QLabel):
+            if isinstance(label.buddy(), QtWidgets.QCheckBox):
+                self.check_box_texts[label.buddy()] = label
+                label.setEnabled(label.buddy().isEnabled())
+                # The box sits level with the first line of its text
+                label.buddy().setMinimumHeight(label.fontMetrics().height())
+                label.installEventFilter(self)
+                label.buddy().installEventFilter(self)
+
+    def _fit_sidebar_to_section_names(self):
+        """Sidebar as wide as its longest section name, with the icon and the paddings of its style."""
+
+        sections = self.ui.listWidget_sections
+        widest = max(sections.fontMetrics().horizontalAdvance(sections.item(row).text())
+                     for row in range(sections.count()))
+        sections.setFixedWidth(max(sections.minimumWidth(), widest + sections.iconSize().width() + 60))
+
+    def _widen_to_fit_the_pages(self):
+        """Window wide enough for its widest page, within the screen, so long translations need no side scrolling."""
+
+        self.ensurePolished()
+        widest = max(area.widget().minimumSizeHint().width()
+                     for area in self.ui.stackedWidget.findChildren(QtWidgets.QScrollArea))
+        scroll_bar = self.style().pixelMetric(QtWidgets.QStyle.PixelMetric.PM_ScrollBarExtent)
+        needed = self.ui.listWidget_sections.width() + widest + scroll_bar + 4
+        if needed > self.width():
+            self.resize(min(needed, self.screen().availableGeometry().width() - 40), self.height())
+
     def eventFilter(self, obj, event):
+        if obj in self.check_box_texts and event.type() == QtCore.QEvent.Type.EnabledChange:
+            self.check_box_texts[obj].setEnabled(obj.isEnabled())
+        if (isinstance(obj, QtWidgets.QLabel) and obj.buddy() in self.check_box_texts
+                and event.type() == QtCore.QEvent.Type.MouseButtonRelease
+                and event.button() == QtCore.Qt.MouseButton.LeftButton and obj.buddy().isEnabled()):
+            obj.buddy().click()
+            return True
         if obj == self.ui.comboBox_language:
             if event.type() == QtCore.QEvent.Type.MouseButtonPress:
                 self.refresh_language_combo()

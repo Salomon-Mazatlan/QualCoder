@@ -14,6 +14,7 @@ class Ui_Dialog_code_text(object):
         Dialog_code_text.setObjectName("Dialog_code_text")
         Dialog_code_text.resize(1054, 695)
         self.verticalLayout = QtWidgets.QVBoxLayout(Dialog_code_text)
+        self.verticalLayout.setContentsMargins(0, 0, 0, 0)
         self.verticalLayout.setObjectName("verticalLayout")
         self.groupBox = QtWidgets.QGroupBox(parent=Dialog_code_text)
         self.groupBox.setMinimumSize(QtCore.QSize(0, 102))

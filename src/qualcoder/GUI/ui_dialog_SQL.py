@@ -14,6 +14,7 @@ class Ui_Dialog_sql(object):
         Dialog_sql.setObjectName("Dialog_sql")
         Dialog_sql.resize(900, 590)
         self.gridLayout = QtWidgets.QGridLayout(Dialog_sql)
+        self.gridLayout.setContentsMargins(0, 0, 0, 0)
         self.gridLayout.setObjectName("gridLayout")
         self.verticalLayout = QtWidgets.QVBoxLayout()
         self.verticalLayout.setObjectName("verticalLayout")
@@ -22,8 +23,15 @@ class Ui_Dialog_sql(object):
         self.groupBox.setMinimumSize(QtCore.QSize(0, 102))
         self.groupBox.setMaximumSize(QtCore.QSize(16777215, 102))
         self.groupBox.setObjectName("groupBox")
+        self.label_title = QtWidgets.QLabel(parent=self.groupBox)
+        self.label_title.setGeometry(QtCore.QRect(233, 4, 480, 50))
+        self.label_title.setProperty("role", "status_title")
+        self.label_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeading|QtCore.Qt.AlignmentFlag.AlignLeft|QtCore.Qt.AlignmentFlag.AlignVCenter)
+        self.label_title.setWordWrap(False)
+        self.label_title.setObjectName("label_title")
         self.label = QtWidgets.QLabel(parent=self.groupBox)
-        self.label.setGeometry(QtCore.QRect(233, 4, 480, 76))
+        self.label.setGeometry(QtCore.QRect(233, 56, 480, 24))
+        self.label.setText("")
         self.label.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeading|QtCore.Qt.AlignmentFlag.AlignLeft|QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.label.setWordWrap(True)
         self.label.setObjectName("label")
@@ -106,7 +114,7 @@ class Ui_Dialog_sql(object):
     def retranslateUi(self, Dialog_sql):
         _translate = QtCore.QCoreApplication.translate
         Dialog_sql.setWindowTitle(_translate("Dialog_sql", "SQL_statements"))
-        self.label.setText(_translate("Dialog_sql", "SQL reports"))
+        self.label_title.setText(_translate("Dialog_sql", "SQL reports"))
         self.pushButton_runSQL.setToolTip(_translate("Dialog_sql", "Run"))
         self.pushButton_runSQL.setText(_translate("Dialog_sql", "Run\n"
 "SQL"))

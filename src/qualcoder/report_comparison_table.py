@@ -32,7 +32,8 @@ import qtawesome as qta  # see: https://pictogrammers.com/library/mdi/
 from sqlite3 import IntegrityError
 
 from .GUI.ui_comparison_table import Ui_Dialog_Comparisons
-from .helpers import ExportDirectoryPathDialog, Message, DialogCodeInText, DialogCodeInImage, DialogCodeInAV, msecs_to_hours_mins_secs
+from .helpers import ExportDirectoryPathDialog, Message, DialogCodeInText, DialogCodeInImage, DialogCodeInAV, msecs_to_hours_mins_secs, \
+    hide_collapsed_end_panes, set_splitter_sizes
 from .ribbon_bar import RibbonBar
 from .select_items import DialogSelectItems
 
@@ -88,7 +89,8 @@ class DialogReportComparisonTable(QtWidgets.QDialog):
         tablefont = f'font: 10pt "{self.app.settings["font"]}";'
         self.ui.tableWidget.setStyleSheet(tablefont)  # should be smaller
         self.ui.tableWidget.cellClicked.connect(self.cell_selected)
-        self.ui.splitter.setSizes([500, 0])
+        set_splitter_sizes(self.ui.splitter, [500, 0])
+        self.ui.splitter.splitterMoved.connect(lambda: hide_collapsed_end_panes(self.ui.splitter))
 
         self.codes, self.categories = self.app.get_codes_categories()
         self.code_selection_mode = "all"
@@ -345,7 +347,7 @@ class DialogReportComparisonTable(QtWidgets.QDialog):
         """
 
         self.ui.checkBox_hide_blanks.setChecked(False)
-        self.ui.splitter.setSizes([500, 0])
+        set_splitter_sizes(self.ui.splitter, [500, 0])
         self.transposed = False
         self.build_columns()
 
@@ -897,7 +899,7 @@ class DialogReportComparisonTable(QtWidgets.QDialog):
             list_item.setText(display)
             self.ui.listWidget.insertItem(row, display)
             self.ui.listWidget.setToolTip(_("Click item for context"))
-        self.ui.splitter.setSizes([300, 200])
+        set_splitter_sizes(self.ui.splitter, [300, 200])
 
     def show_list_item(self):
         """  """
