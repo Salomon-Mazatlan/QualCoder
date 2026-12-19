@@ -330,18 +330,37 @@ def delete_links_of_removed_segments(app, segment_type, already_without_segment)
 
 def move_segment_links(app, segment_type, old_id, new_id):
     """ Move the links of a coded segment to another segment of the same type, after the two were merged.
-    Links the target already has stay on the old id, for delete_links_of_removed_segments. Does not commit. """
+    A link the target already has keeps the memos of both. The link between the two segments goes. Does not commit.
+    Returns:
+        [(old ends, new ends)] of the moved links, each as (fromtype, fromid, totype, toid)
+    """
 
+    moved = []
     try:
         cur = app.conn.cursor()
-        for side in ("from", "to"):
-            cur.execute(f"update or ignore coded_links set {side}id=? where {side}type=? and {side}id=?",
-                        [new_id, segment_type, old_id])
-        # The two merged segments were linked to each other
-        cur.execute("delete from coded_links where fromtype=? and fromid=? and totype=? and toid=?",
-                    [segment_type, new_id, segment_type, new_id])
+        ends = [segment_type, old_id, segment_type, old_id]
+        cur.execute("select rowid, fromtype, fromid, totype, toid, memo from coded_links "
+                    "where (fromtype=? and fromid=?) or (totype=? and toid=?)", ends)
+        for rowid, fromtype, fromid, totype, toid, memo in cur.fetchall():
+            new_ends = (fromtype, new_id if (fromtype, fromid) == (segment_type, old_id) else fromid,
+                        totype, new_id if (totype, toid) == (segment_type, old_id) else toid)
+            if new_ends[:2] == new_ends[2:]:
+                cur.execute("delete from coded_links where rowid=?", [rowid])
+                continue
+            cur.execute("select rowid, memo from coded_links where fromtype=? and fromid=? and totype=? and toid=?",
+                        list(new_ends))
+            existing = cur.fetchone()
+            if existing is None:
+                cur.execute("update coded_links set fromid=?, toid=? where rowid=?", [new_ends[1], new_ends[3], rowid])
+            else:
+                if memo and memo not in (existing[1] or "").split("\n\n"):
+                    cur.execute("update coded_links set memo=? where rowid=?",
+                                [f"{existing[1]}\n\n{memo}" if existing[1] else memo, existing[0]])
+                cur.execute("delete from coded_links where rowid=?", [rowid])
+            moved.append(((fromtype, fromid, totype, toid), new_ends))
     except (sqlite3.Error, AttributeError):  # e.g. no coded_links table yet
         pass
+    return moved
 
 
 def restore_segment_links(app, links, new_ids):

@@ -469,9 +469,9 @@ class DialogEditTextFile(QtWidgets.QDialog):
         self.text = self.ui.plainTextEdit.toPlainText()
         try:
             cur = self.app.conn.cursor()
-            cur.execute("update source set fulltext=? where id=?", (self.text, self.fid))
-            link_tables = save_text_spans(self.app, self.text, self.code_deletions, self.codetext,
+            link_tables = save_text_spans(self.app, self.fid, self.text, self.code_deletions, self.codetext,
                                           self.annotations, self.casetext)
+            cur.execute("update source set fulltext=? where id=?", (self.text, self.fid))
             self.code_deletions = []
             self.app.conn.commit()  # Commit all changes in one go to prevent database inconsistencies
         except Exception as e_:

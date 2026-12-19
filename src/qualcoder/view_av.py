@@ -1985,9 +1985,9 @@ class DialogViewAV(QtWidgets.QDialog):
             cur = self.app.conn.cursor()
             # self.transcription[0] is file id, [1] is the original text
             date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            link_tables = save_text_spans(self.app, self.transcription[0], current_text, self.code_deletions,
+                                          self.codetext, self.annotations, self.casetext)
             cur.execute("update source set fulltext=?, date=? where id=?", [current_text, date, self.transcription[0]])
-            link_tables = save_text_spans(self.app, current_text, self.code_deletions, self.codetext,
-                                          self.annotations, self.casetext)
             self.code_deletions = []
             self.app.conn.commit()  # Commit all changes in one go to prevent database inconsistencies
             self.get_cases_codings_annotations()  # saved positions are the base for the next edits

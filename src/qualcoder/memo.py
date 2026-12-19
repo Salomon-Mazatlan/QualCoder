@@ -25,6 +25,7 @@ import datetime
 import hashlib
 import html
 import inspect
+import json
 import logging
 import os
 import re
@@ -631,6 +632,64 @@ def remap_segment_links(text_, new_ids):
     return SEGMENT_LINK_RE.sub(remap, text_)
 
 
+def move_quotes_of_file(app, fid, new_span):
+    """ After the text of a file was edited, point its quotes in memos and journals to where their text is now.
+    A quote whose text was all deleted becomes a deleted link mark. Does not commit.
+    Args:
+        fid : file id
+        new_span : function (start, end) giving the new (start, end), or None when the text is gone
+    Returns:
+        the names of the changed tables
+    """
+
+    def move(match):
+        if match.group(1) != "quote" or int(match.group(2)) != fid:
+            return match.group(0)
+        start = int(match.group(3))
+        span = new_span(start, start + int(match.group(4)))
+        if span is None:
+            return match.group(0)[:-1] + DELETED_LINK_SUFFIX + "}"
+        return f"{{quote:{fid}_{span[0]}_{span[1] - span[0]}}}"
+
+    return _rewrite_texts_with_segment_links(app, lambda text_: SEGMENT_LINK_RE.sub(move, text_))
+
+
+def record_quote_move(app, fid, steps):
+    """ Keep how the text of a file moved, so the open memo and journal editors move its quotes too.
+    Written in the transaction of the edit: an edit that is rolled back leaves nothing. Does not commit.
+    Args:
+        fid : file id
+        steps : [op, length] of the diff from the old to the new text
+    """
+
+    cur = app.conn.cursor()
+    cur.execute("create temp table if not exists quote_moves (seq integer primary key, fid integer, steps text)")
+    cur.execute("insert into temp.quote_moves (fid, steps) values (?,?)", [fid, json.dumps(steps)])
+    cur.execute("delete from temp.quote_moves where seq <= ?", [cur.lastrowid - 50])  # Editors apply them at once
+
+
+def quote_moves_after(app, seq):
+    """ (seq, fid, steps) of the text moves recorded after seq, oldest first. """
+
+    try:
+        cur = app.conn.cursor()
+        cur.execute("select seq, fid, steps from temp.quote_moves where seq > ? order by seq", [seq])
+        return [(row[0], row[1], json.loads(row[2])) for row in cur.fetchall()]
+    except (sqlite3.OperationalError, AttributeError):  # No text edited yet in this session
+        return []
+
+
+def last_quote_move(app):
+    """ Number of the last recorded text move, 0 if none. """
+
+    try:
+        cur = app.conn.cursor()
+        cur.execute("select coalesce(max(seq), 0) from temp.quote_moves")
+        return cur.fetchone()[0]
+    except (sqlite3.OperationalError, AttributeError):
+        return 0
+
+
 def mark_links_to_deleted_segments(app, tables=None):
     """ Mark the coded segment links of memos and journals whose segment or file was deleted:
     {imquote:12} becomes {imquote:12 deleted}. They stop being links and stay visible, and a new segment
@@ -782,8 +841,10 @@ class SegmentLinksInEditor(QtCore.QObject):
         text_edit.installEventFilter(self)
         text_edit.viewport().installEventFilter(self)
         text_edit.cursorPositionChanged.connect(self._keep_cursor_out_of_links)
+        self._quote_moves_seen = last_quote_move(app)
         if getattr(app, "project_events", None) is not None:
             app.project_events.project_data_changed.connect(self._mark_links_to_deleted_segments)
+            app.project_events.project_data_changed.connect(self._move_quotes_of_edited_files)
 
     def _mark_links_to_deleted_segments(self, tables, source=None):
         """ Links in the editor to a segment or file just deleted are marked, and marks whose id was given
@@ -820,6 +881,48 @@ class SegmentLinksInEditor(QtCore.QObject):
             pass
         except (sqlite3.Error, AttributeError) as err:
             logger.debug(f"Mark links to deleted segments in editor: {err}")
+
+    def _move_quotes_of_edited_files(self, tables, source=None):
+        """ Quotes in the editor follow the edits of their file, as in the database, so saving the editor
+        does not put them back where they were. """
+
+        if not isinstance(tables, list) or "source" not in tables:
+            return
+        try:
+            moves = quote_moves_after(self.app, self._quote_moves_seen)
+            if not moves:
+                return
+            self._quote_moves_seen = moves[-1][0]
+            if self.text_edit.isReadOnly() or self.text_edit.document().find("quote:").isNull():
+                return
+            from .text_spans import new_quote_span  # text_spans imports this module
+            for _seq, fid, steps in moves:
+                edits = []  # (start, end, new text) in document positions
+                block = self.text_edit.document().begin()
+                while block.isValid():
+                    for start, end, kind, values in self._links_in_block(block):
+                        if kind != "quote" or values[0] != fid:
+                            continue
+                        old_span = (values[1], values[1] + values[2])
+                        span = new_quote_span(steps, *old_span)
+                        if span is None:
+                            edits.append((end - 1, end - 1, DELETED_LINK_SUFFIX))  # Before the closing brace
+                        elif span != old_span:
+                            edits.append((start, end, f"{{quote:{fid}_{span[0]}_{span[1] - span[0]}}}"))
+                    block = block.next()
+                if not edits:
+                    continue
+                cursor = QtGui.QTextCursor(self.text_edit.document())
+                cursor.beginEditBlock()
+                for start, end, new_text in sorted(edits, reverse=True):
+                    cursor.setPosition(start)
+                    cursor.setPosition(end, QtGui.QTextCursor.MoveMode.KeepAnchor)
+                    cursor.insertText(new_text)
+                cursor.endEditBlock()
+        except RuntimeError:  # The editor was closed
+            pass
+        except (sqlite3.Error, AttributeError) as err:
+            logger.debug(f"Move quotes in editor: {err}")
 
     @staticmethod
     def _links_in_block(block):

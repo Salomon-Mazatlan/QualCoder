@@ -175,6 +175,7 @@ class DialogCodeText(QtWidgets.QWidget):
         self.edit_pos = 0
         self.no_codes_annotes_cases = None
         self.edit_mode_has_changed = False
+        self.changes_while_editing = []  # Table lists of other windows' changes, applied after edit mode
         self.ui.groupBox_edit_mode.hide()
         lbl_font = f'font: {self.app.settings["fontsize"] - 2}pt "{self.app.settings["font"]}";'
         self.ui.label_editing.setStyleSheet(lbl_font)
@@ -4572,6 +4573,10 @@ class DialogCodeText(QtWidgets.QWidget):
             source: Event emitter, ignored when it is this dialog.
         """
 
+        if getattr(self, 'edit_mode', False):  # Reloading now would discard the edits, so wait until edit mode is left
+            if isinstance(tables, list) and source is not self and sorted(tables) not in self.changes_while_editing:
+                self.changes_while_editing.append(sorted(tables))
+            return
         if isinstance(tables, list) and "coded_links" in tables:  # Also the links made in this dialog
             try:
                 self._load_linked_segment_keys()
@@ -6079,26 +6084,25 @@ class DialogCodeText(QtWidgets.QWidget):
             print("Should not occur")
             return
         cursor = self.app.conn.cursor()
-        cursor.execute("update source set fulltext=? where id=?",
-                       [self.edit_original_source, self.edit_original_source_id])
-        # print("source id:", self.edit_original_source_id)
-        # print("Source: ", self.edit_original_source)
-        # print("Codes:", self.edit_original_codes)
-        for c in self.edit_original_codes:
-            cursor.execute("update code_text set seltext=?, pos0=?, pos1=? where ctid=?",
-                           [c[1], c[2], c[3], c[0]])
-        # print("annotes:", self.edit_original_annotations)
-        for a in self.edit_original_annotations:
-            cursor.execute("update annotation set pos0=?, pos1=? where anid=?",
-                           [a[1], a[2], a[0]])
-        # print("Case assignment", self.edit_original_case_assignment)
-        for ca in self.edit_original_case_assignment:
-            # ca[0] is case_text.id (from 'select id, pos0, pos1'), so restore by id, not caseid
-            cursor.execute("update case_text set pos0=?, pos1=? where id=?",
-                           [ca[1], ca[2], ca[0]])
-        self.app.conn.commit()
+        fid = self.edit_original_source_id
+        spans = []
+        # Original rows are (id, pos0, pos1), codings (ctid, seltext, pos0, pos1); restored by id
+        for (table, key), originals in zip((("code_text", "ctid"), ("annotation", "anid"), ("case_text", "id")),
+                                           (self.edit_original_codes, self.edit_original_annotations,
+                                            self.edit_original_case_assignment)):
+            cursor.execute(f"select {key}, pos0, pos1 from {table} where fid=? and pos0 is not null", [fid])
+            now = {row[0]: row[1:] for row in cursor.fetchall()}
+            spans.append([{key: o[0], 'pos0': now[o[0]][0], 'pos1': now[o[0]][1], 'newpos0': o[-2],
+                           'newpos1': o[-1]} for o in originals if o[0] in now])
+        try:
+            changed_tables = save_text_spans(self.app, fid, self.edit_original_source, [], *spans)
+            cursor.execute("update source set fulltext=? where id=?", [self.edit_original_source, fid])
+            self.app.conn.commit()
+        except Exception:
+            self.app.conn.rollback()
+            raise
         self.app.delete_backup = False
-        self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'])
+        self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'] + changed_tables)
         self.clear_edit_variables()
         self.ui.plainTextEdit.installEventFilter(self.eventFilterTT)
         self.annotations = self.app.get_annotations()
@@ -6217,6 +6221,7 @@ class DialogCodeText(QtWidgets.QWidget):
         )
         self.ed_highlight()
         self.edit_mode_has_changed = False
+        self.code_deletions = []
         self.ui.plainTextEdit.textChanged.connect(self.update_positions)
         text_cursor = self.ui.plainTextEdit.textCursor()
         if self.edit_pos >= len(self.text):
@@ -6248,9 +6253,9 @@ class DialogCodeText(QtWidgets.QWidget):
             self.file_['characters'] = len(self.text)
             cur = self.app.conn.cursor()
             try:
+                link_tables = save_text_spans(self.app, self.file_['id'], self.text, self.code_deletions,
+                                              self.ed_codetext, self.ed_annotations, self.ed_casetext)
                 cur.execute("update source set fulltext=? where id=?", (self.text, self.file_['id']))
-                link_tables = save_text_spans(self.app, self.text, self.code_deletions, self.ed_codetext,
-                                              self.ed_annotations, self.ed_casetext)
                 self.app.conn.commit()  # text and positions in one go, never half saved
             except Exception:
                 self.app.conn.rollback()
@@ -6286,6 +6291,9 @@ class DialogCodeText(QtWidgets.QWidget):
         # text and positions in memory. Only when something was actually edited.
         if text_edited:
             self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'] + link_tables)
+        changes, self.changes_while_editing = self.changes_while_editing, []
+        for tables in changes:
+            self._on_project_data_changed(tables, None)
 
     def edit_mode_find(self, direction:str="next"):
         """  Move forward or backward through the edit document.
