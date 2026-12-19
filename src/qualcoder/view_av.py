@@ -43,6 +43,7 @@ from .context_help import open_module_help
 from .helpers import NumberBar, msecs_to_hours_mins_secs, Message, ExportDirectoryPathDialog, select_file_to_open
 from .html_parser import html_to_text  # Homologate transcript formats with Manage files
 from .select_items import DialogSelectItems
+from .text_spans import save_text_spans, shift_spans_for_text_diff
 from .view_av_waveform import waveform_backend_available, waveform_png_is_current, generate_waveform_png_async, \
     waveform_colour, keyframe_interval_seconds  # noqa: F401  (WaveformSeekBar used via the promoted .ui widget)
 
@@ -1974,7 +1975,7 @@ class DialogViewAV(QtWidgets.QDialog):
         self.update_database_text()
         
     def update_database_text(self):
-        """ Called every 10 seconds via textchanged_timer """
+        """ Called every 20 seconds via textchanged_timer """
 
         if not self.text_has_changed:
             return
@@ -1985,16 +1986,11 @@ class DialogViewAV(QtWidgets.QDialog):
             # self.transcription[0] is file id, [1] is the original text
             date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             cur.execute("update source set fulltext=?, date=? where id=?", [current_text, date, self.transcription[0]])
-            for item in self.code_deletions:
-                cur.execute(item)
+            link_tables = save_text_spans(self.app, current_text, self.code_deletions, self.codetext,
+                                          self.annotations, self.casetext)
             self.code_deletions = []
-            self.update_codings()
-            self.codetext = []
-            self.update_annotations()
-            self.annotations = []
-            self.update_casetext()
-            self.casetext = []
             self.app.conn.commit()  # Commit all changes in one go to prevent database inconsistencies
+            self.get_cases_codings_annotations()  # saved positions are the base for the next edits
             # Update transcript in vectorstore
             name = self.transcription[2]
             self.app.vectorstore_import_document(
@@ -2007,7 +2003,7 @@ class DialogViewAV(QtWidgets.QDialog):
         self.text = current_text
         self.prev_text = copy(self.text)
         self.app.delete_backup = False
-        self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'])
+        self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'] + link_tables)
 
     def _emit_project_table_changes(self, tables):
         """Notify other open dialogs about changed project tables."""
@@ -2042,180 +2038,9 @@ class DialogViewAV(QtWidgets.QDialog):
         self.text = self.ui.textEdit.toPlainText()
         diff = diff_match_patch.diff_match_patch()
         diff_list = diff.diff_main(self.prev_text, self.text)
-        # print(diff_list)
-        extending = True
-        preceding_pos = 0
-        chars_len = 0
-        pre_chars_len = 0
-        post_chars_len = 0
-        if len(diff_list) == 2 and diff_list[0][0] == 1:
-            # print("Add at start")
-            chars_len = len(diff_list[0][1])
-            pre_chars_len = 0
-            preceding_pos = 0
-        if len(diff_list) == 2 and diff_list[0][0] == -1:
-            # print("Remove from start")
-            extending = False
-            chars_len = len(diff_list[0][1])
-            pre_chars_len = 0
-            preceding_pos = 0
-            post_chars_len = len(diff_list[1][1])
-        if len(diff_list) == 2 and diff_list[1][0] == 1:
-            # print("Add at end")
-            chars_len = len(diff_list[1][1])
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-        if len(diff_list) == 2 and diff_list[1][0] == -1:
-            # print("Remove from end")
-            extending = False
-            chars_len = len(diff_list[1][1])
-            post_chars_len = 0
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-        if len(diff_list) == 3 and diff_list[1][0] == 1:
-            # print("Add in middle")
-            chars_len = len(diff_list[1][1])
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-        if len(diff_list) == 3 and diff_list[1][0] == -1:
-            # print("Delete from middle")
-            extending = False
-            chars_len = len(diff_list[1][1])
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-            post_chars_len = len(diff_list[2][1])
-        # Adding characters
-        if extending:
-            for c in self.codetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c[
-                    'newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] += chars_len
-                    c['newpos1'] += chars_len
-                    changed = True
-                if not changed and c['newpos0'] is not None and c['newpos0'] < preceding_pos < c['newpos1']:
-                    c['newpos1'] += chars_len
-            for c in self.annotations:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c[
-                    'newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] += chars_len
-                    c['newpos1'] += chars_len
-                    changed = True
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos < c['newpos1']:
-                    c['newpos1'] += chars_len
-            for c in self.casetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c[
-                    'newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] += chars_len
-                    c['newpos1'] += chars_len
-                    changed = True
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos < c['newpos1']:
-                    c['newpos1'] += chars_len
-            self.highlight()
-            self.prev_text = copy(self.text)
-            return
-        # Removing characters
-        if not extending:
-            for c in self.codetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c[
-                    'newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                # Remove, as entire text is being removed (e.g. copy replace)
-                if c['newpos0'] is not None and not changed and c['newpos0'] >= preceding_pos and \
-                        c['newpos1'] < preceding_pos - pre_chars_len + post_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                    self.code_deletions.append(f"delete from code_text where ctid={c['ctid']}")
-                    c['newpos0'] = None
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos <= c['newpos1']:
-                    c['newpos1'] -= chars_len
-                    if c['newpos1'] < c['newpos0']:
-                        self.code_deletions.append(f"delete from code_text where ctid={c['ctid']}")
-                        c['newpos0'] = None
-            for c in self.annotations:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c[
-                    'newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                # Remove, as entire text is being removed (e.g. copy replace)
-                # De-nested to loop level (it sat inside the if that had just set changed=True) and
-                # table name fixed: 'annotation', not 'annotations'.
-                if c['newpos0'] is not None and not changed and c['newpos0'] >= preceding_pos and c[
-                        'newpos1'] < preceding_pos - pre_chars_len + post_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                    self.code_deletions.append(f"delete from annotation where anid={c['anid']}")
-                    c['newpos0'] = None
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos <= c['newpos1']:
-                    c['newpos1'] -= chars_len
-                    if c['newpos1'] < c['newpos0']:
-                        self.code_deletions.append(f"delete from annotation where anid={c['anid']}")
-                        c['newpos0'] = None
-            for c in self.casetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c[
-                    'newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                # Remove, as entire text is being removed (e.g. copy replace)
-                if c['newpos0'] is not None and not changed and c['newpos0'] >= preceding_pos and \
-                        c['newpos1'] < preceding_pos - pre_chars_len + post_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                    self.code_deletions.append(f"delete from case_text where id={c['id']}")
-                    c['newpos0'] = None
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos <= c['newpos1']:
-                    c['newpos1'] -= chars_len
-                    if c['newpos1'] < c['newpos0']:
-                        self.code_deletions.append(f"delete from case_text where id={c['id']}")
-                        c['newpos0'] = None
+        self.code_deletions += shift_spans_for_text_diff(diff_list, self.codetext, self.annotations, self.casetext)
         self.highlight()
         self.prev_text = copy(self.text)
-
-    def update_casetext(self):
-        """ Update linked case text positions. """
-
-        sql = "update case_text set pos0=?, pos1=? where id=? and (pos0 !=? or pos1 !=?)"
-        cur = self.app.conn.cursor()
-        for c in self.casetext:
-            if c['newpos0'] is not None:
-                cur.execute(sql, [c['newpos0'], c['newpos1'], c['id'], c['newpos0'], c['newpos1']])
-            if c['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning case
-                cur.execute("delete from case_text where id=?", [c['id']])
-
-    def update_annotations(self):
-        """ Update annotation positions. """
-
-        sql = "update annotation set pos0=?, pos1=? where anid=? and (pos0 !=? or pos1 !=?)"
-        cur = self.app.conn.cursor()
-        for a in self.annotations:
-            if a['newpos0'] is not None and a['newpos0'] >= 0:
-                cur.execute(sql, [a['newpos0'], a['newpos1'], a['anid'], a['newpos0'], a['newpos1']])
-            if a['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning case
-                cur.execute("delete from annotation where anid=?", [a['anid']])
-
-    def update_codings(self):
-        """ Update coding positions and seltext. """
-
-        cur = self.app.conn.cursor()
-        sql = "update code_text set pos0=?, pos1=?, seltext=? where ctid=?"
-        for c in self.codetext:
-            if c['newpos0'] is not None and c['newpos0'] >= 0:
-                seltext = self.text[c['newpos0']:c['newpos1']]
-                cur.execute(sql, [c['newpos0'], c['newpos1'], seltext, c['ctid']])
-            if c['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning case
-                cur.execute("delete from code_text where ctid=?", [c['ctid']])
 
     def highlight(self):
         """ Add coding and annotation highlights. """

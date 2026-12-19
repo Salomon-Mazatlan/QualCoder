@@ -33,6 +33,7 @@ import unicodedata
 
 from .GUI.ui_edit_text import Ui_Dialog_edit_text
 from .helpers import MarkdownHighlighter
+from .text_spans import save_text_spans, shift_spans_for_text_diff
 
 logger = logging.getLogger(__name__)
 
@@ -231,135 +232,7 @@ class DialogEditTextFile(QtWidgets.QDialog):
         self.text = self.ui.plainTextEdit.toPlainText()
         diff = diff_match_patch.diff_match_patch()
         diff_list = diff.diff_main(self.prev_text, self.text)
-        # print(diff_list)
-        extending = True
-        preceding_pos = 0
-        chars_len = 0
-        pre_chars_len = 0
-        post_chars_len = 0
-        if len(diff_list) == 2 and diff_list[0][0] == 1:
-            # print("Add at start")
-            chars_len = len(diff_list[0][1])
-            pre_chars_len = 0
-            preceding_pos = 0
-        if len(diff_list) == 2 and diff_list[0][0] == -1:
-            # print("Remove from start")
-            extending = False
-            chars_len = len(diff_list[0][1])
-            pre_chars_len = 0
-            preceding_pos = 0
-            post_chars_len = len(diff_list[1][1])
-        if len(diff_list) == 2 and diff_list[1][0] == 1:
-            # print("Add at end")
-            chars_len = len(diff_list[1][1])
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-        if len(diff_list) == 2 and diff_list[1][0] == -1:
-            # print("Remove from end")
-            extending = False
-            chars_len = len(diff_list[1][1])
-            post_chars_len = 0
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-        if len(diff_list) == 3 and diff_list[1][0] == 1:
-            # print("Add in middle")
-            chars_len = len(diff_list[1][1])
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-        if len(diff_list) == 3 and diff_list[1][0] == -1:
-            # print("Delete from middle")
-            extending = False
-            chars_len = len(diff_list[1][1])
-            pre_chars_len = len(diff_list[0][1])
-            preceding_pos = pre_chars_len - 1
-            post_chars_len = len(diff_list[2][1])
-        # Adding characters
-        if extending:
-            for c in self.codetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c['newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] += chars_len
-                    c['newpos1'] += chars_len
-                    changed = True
-                if not changed and c['newpos0'] is not None and c['newpos0'] < preceding_pos < c['newpos1']:
-                    c['newpos1'] += chars_len
-            for c in self.annotations:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c['newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] += chars_len
-                    c['newpos1'] += chars_len
-                    changed = True
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos < c['newpos1']:
-                    c['newpos1'] += chars_len
-            for c in self.casetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c['newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] += chars_len
-                    c['newpos1'] += chars_len
-                    changed = True
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos < c['newpos1']:
-                    c['newpos1'] += chars_len
-            self.highlight()
-            self.prev_text = copy(self.text)
-            return
-        # Removing characters
-        if not extending:
-            for c in self.codetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c['newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                # Remove, as entire text is being removed (e.g. copy replace)
-                if c['newpos0'] is not None and not changed and c['newpos0'] >= preceding_pos and \
-                        c['newpos1'] < preceding_pos - pre_chars_len + post_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                    self.code_deletions.append(f"delete from code_text where ctid={c['ctid']}")
-                    c['newpos0'] = None
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos <= c['newpos1']:
-                    c['newpos1'] -= chars_len
-                    if c['newpos1'] < c['newpos0']:
-                        self.code_deletions.append(f"delete from code_text where ctid={c['ctid']}")
-                        c['newpos0'] = None
-            for c in self.annotations:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c['newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                    # Remove, as entire text is being removed (e.g. copy replace)
-                    if not changed and c['newpos0'] >= preceding_pos and c['newpos1'] < preceding_pos - pre_chars_len + post_chars_len:
-                        c['newpos0'] -= chars_len
-                        c['newpos1'] -= chars_len
-                        changed = True
-                        self.code_deletions.append(f"delete from annotations where anid={c['anid']}")
-                        c['newpos0'] = None
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos <= c['newpos1']:
-                    c['newpos1'] -= chars_len
-                    if c['newpos1'] < c['newpos0']:
-                        self.code_deletions.append(f"delete from annotation where anid={c['anid']}")
-                        c['newpos0'] = None
-            for c in self.casetext:
-                changed = False
-                if c['newpos0'] is not None and c['newpos0'] >= preceding_pos and c['newpos0'] >= preceding_pos - pre_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                # Remove, as entire text is being removed (e.g. copy replace)
-                if c['newpos0'] is not None and not changed and c['newpos0'] >= preceding_pos and \
-                        c['newpos1'] < preceding_pos - pre_chars_len + post_chars_len:
-                    c['newpos0'] -= chars_len
-                    c['newpos1'] -= chars_len
-                    changed = True
-                    self.code_deletions.append(f"delete from case_text where id={c['id']}")
-                    c['newpos0'] = None
-                if c['newpos0'] is not None and not changed and c['newpos0'] < preceding_pos <= c['newpos1']:
-                    c['newpos1'] -= chars_len
-                    if c['newpos1'] < c['newpos0']:
-                        self.code_deletions.append(f"delete from case_text where id={c['id']}")
-                        c['newpos0'] = None
+        self.code_deletions += shift_spans_for_text_diff(diff_list, self.codetext, self.annotations, self.casetext)
         self.highlight()
         self.prev_text = copy(self.text)
 
@@ -590,22 +463,22 @@ class DialogEditTextFile(QtWidgets.QDialog):
     def accept(self):
         """ Accepted button overridden method. """
 
+        if not self.has_changed:  # nothing typed: keep the stored text, Qt turns \r\n into \n
+            super(DialogEditTextFile, self).accept()
+            return
         self.text = self.ui.plainTextEdit.toPlainText()
         try:
             cur = self.app.conn.cursor()
             cur.execute("update source set fulltext=? where id=?", (self.text, self.fid))
-            for item in self.code_deletions:
-                cur.execute(item)
+            link_tables = save_text_spans(self.app, self.text, self.code_deletions, self.codetext,
+                                          self.annotations, self.casetext)
             self.code_deletions = []
-            self.update_codings()
-            self.update_annotations()
-            self.update_casetext()
             self.app.conn.commit()  # Commit all changes in one go to prevent database inconsistencies
         except Exception as e_:
             print(e_)
             self.app.conn.rollback()
             raise
-        self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'])
+        self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'] + link_tables)
         # update doc in vectorstore
         if self.has_changed:
             self.app.vectorstore_import_document(self.fid, self.name, self.text)
@@ -616,40 +489,6 @@ class DialogEditTextFile(QtWidgets.QDialog):
 
         if getattr(self.app, "project_events", None) is not None:
             self.app.project_events.emit_table_changes(tables, source=self)
-
-    def update_casetext(self):
-        """ Update linked case text positions. """
-
-        sql = "update case_text set pos0=?, pos1=? where id=? and (pos0 !=? or pos1 !=?)"
-        cur = self.app.conn.cursor()
-        for c in self.casetext:
-            if c['newpos0'] is not None:
-                cur.execute(sql, [c['newpos0'], c['newpos1'], c['id'], c['newpos0'], c['newpos1']])
-            if c['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning case
-                cur.execute("delete from case_text where id=?", [c['id']])
-
-    def update_annotations(self):
-        """ Update annotation positions. """
-
-        sql = "update annotation set pos0=?, pos1=? where anid=? and (pos0 !=? or pos1 !=?)"
-        cur = self.app.conn.cursor()
-        for a in self.annotations:
-            if a['newpos0'] is not None:
-                cur.execute(sql, [a['newpos0'], a['newpos1'], a['anid'], a['newpos0'], a['newpos1']])
-            if a['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning case
-                cur.execute("delete from annotation where anid=?", [a['anid']])
-
-    def update_codings(self):
-        """ Update coding positions and seltext. """
-
-        cur = self.app.conn.cursor()
-        sql = "update code_text set pos0=?, pos1=?, seltext=? where ctid=?"
-        for c in self.codetext:
-            if c['newpos0'] is not None:
-                seltext = self.text[c['newpos0']:c['newpos1']]
-                cur.execute(sql, [c['newpos0'], c['newpos1'], seltext, c['ctid']])
-            if c['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning case
-                cur.execute("delete from code_text where ctid=?", [c['ctid']])
 
     def textedit_menu(self, position):
         """ Context menu for select all and copy of text. """

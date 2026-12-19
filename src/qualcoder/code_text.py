@@ -68,6 +68,7 @@ from .select_linked_coded import (SelectLinkedCodedSegment, delete_links_of_remo
                                   get_linked_segment_keys, linked_ids_without_segment, prepare_link_dialog,
                                   restore_segment_links, save_segment_link)
 from .speakers import DialogSpeakers, speaker_coder_name
+from .text_spans import save_text_spans, shift_spans_for_text_diff
 from .coder_names import DialogCoderNames
 
 ai_search_analysis_max_count = 10  # How many chunks of data are analysed in the second stage
@@ -6238,6 +6239,7 @@ class DialogCodeText(QtWidgets.QWidget):
         self.ui.widget_left.show()
         self.prev_text = ""
         text_edited = self.edit_mode_has_changed
+        link_tables = []
         if self.edit_mode_has_changed:
             self.text = self.ui.plainTextEdit.toPlainText()
             self.file_['fulltext'] = self.text
@@ -6245,17 +6247,15 @@ class DialogCodeText(QtWidgets.QWidget):
             # Keep 'characters' in sync with the edited text
             self.file_['characters'] = len(self.text)
             cur = self.app.conn.cursor()
-            cur.execute("update source set fulltext=? where id=?", (self.text, self.file_['id']))
-            self.app.conn.commit()
-            links_without_segment = linked_ids_without_segment(self.app, 'ctid')
-            for item in self.code_deletions:
-                cur.execute(item)
-            delete_links_of_removed_segments(self.app, 'ctid', links_without_segment)
-            self.app.conn.commit()
+            try:
+                cur.execute("update source set fulltext=? where id=?", (self.text, self.file_['id']))
+                link_tables = save_text_spans(self.app, self.text, self.code_deletions, self.ed_codetext,
+                                              self.ed_annotations, self.ed_casetext)
+                self.app.conn.commit()  # text and positions in one go, never half saved
+            except Exception:
+                self.app.conn.rollback()
+                raise
             self.code_deletions = []
-            self.ed_update_codings()
-            self.ed_update_annotations()
-            self.ed_update_casetext()
             # Update vectorstore
             self.app.vectorstore_import_document(
                 self.file_['id'], self.file_['name'], self.text
@@ -6285,7 +6285,7 @@ class DialogCodeText(QtWidgets.QWidget):
         # must reload and re-verify the page mapping; without this it keeps stale
         # text and positions in memory. Only when something was actually edited.
         if text_edited:
-            self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'])
+            self._emit_project_table_changes(['source', 'code_text', 'annotation', 'case_text'] + link_tables)
 
     def edit_mode_find(self, direction:str="next"):
         """  Move forward or backward through the edit document.
@@ -6357,64 +6357,8 @@ class DialogCodeText(QtWidgets.QWidget):
         diff = diff_match_patch.diff_match_patch()
         diff_list = diff.diff_main(self.prev_text, self.text)
 
-        def apply_insert(items, at, length, keep_start_anchor):
-            """ Shift or extend spans for an insertion of 'length' chars at 'at'. """
-            for c in items:
-                if c['newpos0'] is None:
-                    continue
-                if c['newpos0'] >= at:
-                    c['newpos0'] += length
-                    c['newpos1'] += length
-                    if keep_start_anchor and c['pos0'] == 0:
-                        c['newpos0'] = 0  # span anchored at file start absorbs the insert
-                elif c['newpos0'] < at < c['newpos1']:
-                    c['newpos1'] += length  # insert inside the span extends it
-
-        def apply_delete(items, at, length, delete_sql):
-            """ Shift, shrink or drop spans for a deletion of [at, at + length). """
-            for c in items:
-                if c['newpos0'] is None:
-                    continue
-                if c['newpos0'] >= at + length:
-                    c['newpos0'] -= length
-                    c['newpos1'] -= length
-                elif c['newpos0'] >= at:
-                    if c['newpos1'] <= at + length:
-                        # Span fully inside the deleted range
-                        self.code_deletions.append(delete_sql(c))
-                        c['newpos0'] = None
-                    else:
-                        c['newpos0'] = at
-                        c['newpos1'] -= length
-                elif c['newpos1'] > at:
-                    # Tail of the span overlaps the deleted range
-                    c['newpos1'] -= min(c['newpos1'], at + length) - at
-                    if c['newpos1'] <= c['newpos0']:
-                        self.code_deletions.append(delete_sql(c))
-                        c['newpos0'] = None
-
-        # Walk the diff left to right, applying each insert/delete at its running
-        # position. Handles any diff shape (replacements, multiple edits) and avoids
-        # the off-by-one of the old preceding_pos = pre_len - 1 boundary arithmetic,
-        # which shifted/shrank spans adjacent to the edit point
-        pos = 0
-        for op, data in diff_list:
-            if op == 0:
-                pos += len(data)
-                continue
-            length = len(data)
-            if op == 1:
-                apply_insert(self.ed_codetext, pos, length, True)
-                apply_insert(self.ed_annotations, pos, length, False)
-                apply_insert(self.ed_casetext, pos, length, True)
-                pos += length
-            else:
-                apply_delete(self.ed_codetext, pos, length,
-                             lambda c: f"delete from code_text where ctid={c['ctid']}")
-                apply_delete(self.ed_annotations, pos, length,
-                             lambda c: f"delete from annotation where anid={c['anid']}")
-                apply_delete(self.ed_casetext, pos, length,
-                             lambda c: f"delete from case_text where id={c['id']}")
+        self.code_deletions += shift_spans_for_text_diff(diff_list, self.ed_codetext, self.ed_annotations,
+                                                         self.ed_casetext)
         self.ed_highlight()
         self.prev_text = copy(self.text)
 
@@ -6662,45 +6606,6 @@ class DialogCodeText(QtWidgets.QWidget):
         self.no_codes_annotes_cases = False
         if self.ed_casetext == [] and self.ed_annotations == [] and self.ed_codetext == []:
             self.no_codes_annotes_cases = True
-
-    def ed_update_casetext(self):
-        """ Update linked case text positions. """
-
-        sql = "update case_text set pos0=?, pos1=? where id=? and (pos0 !=? or pos1 !=?)"
-        cur = self.app.conn.cursor()
-        for c in self.ed_casetext:
-            if c['newpos0'] is None:
-                cur.execute("delete from case_text where id=?", [c['id']])
-                continue
-            if c['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning case
-                c['newpos1'] = len(self.text)
-            cur.execute(sql, [c['newpos0'], c['newpos1'], c['id'], c['newpos0'], c['newpos1']])
-        self.app.conn.commit()
-
-    def ed_update_annotations(self):
-        """ Update annotation positions. """
-
-        sql = "update annotation set pos0=?, pos1=? where anid=? and (pos0 !=? or pos1 !=?)"
-        cur = self.app.conn.cursor()
-        for a in self.ed_annotations:
-            if a['newpos0'] is None:  # deletion marker; DB delete already queued in code_deletions
-                continue
-            cur.execute(sql, [a['newpos0'], a['newpos1'], a['anid'], a['newpos0'], a['newpos1']])
-        self.app.conn.commit()
-
-    def ed_update_codings(self):
-        """ Update coding positions and seltext. """
-
-        cur = self.app.conn.cursor()
-        sql = "update code_text set pos0=?, pos1=?, seltext=? where ctid=?"
-        for c in self.ed_codetext:
-            if c['newpos0'] is None:  # deletion marker; DB delete already queued in code_deletions
-                continue
-            if c['newpos1'] > len(self.text):  # '>': pos1 == len is a valid end-spanning code
-                c['newpos1'] = len(self.text)  # clamp, never delete a valid code
-            seltext = self.text[c['newpos0']:c['newpos1']]
-            cur.execute(sql, [c['newpos0'], c['newpos1'], seltext, c['ctid']])
-        self.app.conn.commit()
 
     # AI functions
 

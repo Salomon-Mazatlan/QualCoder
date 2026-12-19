@@ -328,6 +328,22 @@ def delete_links_of_removed_segments(app, segment_type, already_without_segment)
     return delete_segment_links(app, segment_type, removed_ids)
 
 
+def move_segment_links(app, segment_type, old_id, new_id):
+    """ Move the links of a coded segment to another segment of the same type, after the two were merged.
+    Links the target already has stay on the old id, for delete_links_of_removed_segments. Does not commit. """
+
+    try:
+        cur = app.conn.cursor()
+        for side in ("from", "to"):
+            cur.execute(f"update or ignore coded_links set {side}id=? where {side}type=? and {side}id=?",
+                        [new_id, segment_type, old_id])
+        # The two merged segments were linked to each other
+        cur.execute("delete from coded_links where fromtype=? and fromid=? and totype=? and toid=?",
+                    [segment_type, new_id, segment_type, new_id])
+    except (sqlite3.Error, AttributeError):  # e.g. no coded_links table yet
+        pass
+
+
 def restore_segment_links(app, links, new_ids):
     """ Put back links deleted by delete_segment_links, after their segments were restored. Does not commit.
     Args:
