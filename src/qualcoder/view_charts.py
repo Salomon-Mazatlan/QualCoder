@@ -28,10 +28,14 @@ import html as html_module
 import io
 import json
 import logging
+import math
 from pathlib import Path
+import random
 import re
 import tempfile  # Create a temporary file
 import webbrowser
+from matplotlib.backend_bases import MouseEvent
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 import openpyxl
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -43,12 +47,14 @@ import plotly.graph_objects as go
 import qtawesome as qta  # see: https://pictogrammers.com/library/mdi/
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtWidgets import QDialog
-from PyQt6.QtGui import QIcon
 import shutil
 
 from .chart_preview import figure_tables, image_figure, matplotlib_figure, preferred_size
+from .chart_segments import AttributeSource, ChartSegmentsPanel, ChartSegmentSource, HistorySource, \
+    SegmentPairSource, WordSource
+from .exclude_list import EXCLUDED, ExcludeList, HIDDEN, read_words_file, single_word
 from .GUI.ui_dialog_charts import Ui_DialogCharts
-from .helpers import Message, select_file_to_open, select_file_to_save
+from .helpers import hide_collapsed_end_panes, Message, select_file_to_open, select_file_to_save, set_splitter_sizes
 from .report_attributes import DialogSelectAttributeParameters
 from .report_relations import code_relation_type
 from .ribbon_bar import card_rules, RibbonBar
@@ -56,6 +62,43 @@ from .simple_wordcloud import Wordcloud
 from . import stopwords
 
 logger = logging.getLogger(__name__)
+
+MAX_IMAGE_PIXELS = 60_000_000  # Of a chart exported or copied as an image
+MAX_IMAGE_SIDE = 30_000
+
+
+def save_tables_as_workbook(app, file_path, tables):
+    """ Save tables as the sheets of an Excel file.
+    Args:
+        app : App class
+        file_path : String
+        tables : list of (sheet name, headers, rows)
+    Returns: True when saved, the user has been told otherwise """
+
+    workbook = openpyxl.Workbook()
+    workbook.remove(workbook.active)
+    for sheet_name, headers, rows in tables:
+        sheet = workbook.create_sheet(sheet_name)
+        if headers:
+            sheet.append([ViewCharts._spreadsheet_value(header) for header in headers])
+            for cell in sheet[1]:
+                cell.font = Font(bold=True)
+            sheet.freeze_panes = "A2"
+        for row in rows:
+            sheet.append([ViewCharts._spreadsheet_value(value) for value in row])
+        for index, column in enumerate(sheet.columns, 1):
+            for cell in column:
+                if cell.data_type == "f":  # A text that starts with = is not a formula
+                    cell.data_type = "s"
+            longest = max((len(str(cell.value)) for cell in column[:200] if cell.value is not None), default=0)
+            sheet.column_dimensions[get_column_letter(index)].width = min(max(longest + 2, 8), 60)
+    try:
+        workbook.save(file_path)
+    except OSError as err:
+        logger.error(err)
+        Message(app, _("Error"), str(err), "warning").exec()
+        return False
+    return True
 
 
 class ViewCharts(QDialog):
@@ -73,7 +116,6 @@ class ViewCharts(QDialog):
         self.attributes_msg = ""  # Tooltip msg for filtering based on attribute selection
         self.attribute_case_ids_and_names = []  # Used for Case heatmaps based on attribute selection
 
-        self.stopwords_filepath = None
         self.current_fig = None  # Plotly figure shown in the preview, used by the export buttons
         self.current_wordcloud_png = None  # Word cloud image shown in the preview
         self.current_wordcloud_words = []  # (word, count) of the word cloud shown in the preview
@@ -82,6 +124,10 @@ class ViewCharts(QDialog):
         self.current_data_csv = None  # Dataset of the coding history, offered in the browser view
         self.current_data_kpis = []  # (label, value) summary cards for the browser view
         self.preview_canvas = None
+        self.current_word_boxes = []  # (word, x0, y0, x1, y1) of the word cloud shown in the preview
+        self.wordcloud_arrangement = 0  # Seed of the places of the words, renewed by the Preview button
+        self.exclude_list = ExcludeList(self.app.project_path)
+        self.segment_source = None  # What the marks of the chart shown stand for
         self._preview_counter = 0
         self._refreshing = False
         # Word cloud image and browser page, removed with the dialog or when QualCoder closes
@@ -183,6 +229,7 @@ class ViewCharts(QDialog):
         self.ui.lineEdit_proximity.setValidator(QtGui.QIntValidator(0, 100000))
         self.ui.lineEdit_proximity.setText("200")
         self.ui.lineEdit_proximity.textChanged.connect(self.mark_preview_stale)
+        self.ui.comboBox_font_size.currentIndexChanged.connect(self.redraw_preview_with_font_size)
         self.ui.checkBox_grayscale.stateChanged.connect(self.mark_preview_stale)
         self.ui.checkBox_hide_title.stateChanged.connect(self.mark_preview_stale)
         self.ui.radioButton_file.clicked.connect(self.fill_chart_data_combobox)
@@ -205,7 +252,6 @@ class ViewCharts(QDialog):
         self.ui.comboBox_wordcloud_foreground.addItems(wordcloud_foregrounds)
         wordcloud_ngram_options = ["1", "2", "3", "4"]
         self.ui.comboBox_ngrams.addItems(wordcloud_ngram_options)
-        self.ui.pushButton_stopwords.clicked.connect(self.set_stopwords_filepath)
         languages = ["  ", "Deutsch de", "English en", "Español es", "Français fr", "Italiano it", "Português pt"]
         for lang in languages:
             lang_code = lang[-2:]
@@ -221,6 +267,18 @@ class ViewCharts(QDialog):
         self.ui.comboBox_wordcloud_shape.addItem(_('Rectangular'), 'rect')
         self.ui.comboBox_wordcloud_shape.addItem(_('Circular'), 'circle')
         self.ui.comboBox_wordcloud_shape.addItem(_('Triangular'), 'triangle')
+        self.ui.comboBox_ngrams.currentIndexChanged.connect(self.update_exclude_list_table_state)
+        for button, icon, action in ((self.ui.pushButton_add_word, 'mdi6.plus', self.add_excluded_word),
+                                     (self.ui.pushButton_stopwords, 'mdi6.import', self.import_stopwords),
+                                     (self.ui.pushButton_export_exclude_list, 'mdi6.export', self.export_exclude_list)):
+            button.setIcon(qta.icon(icon, options=[{'scale_factor': 1.3}]))
+            button.clicked.connect(action)
+        header = self.ui.tableWidget_exclude_list.horizontalHeader()
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.ui.tableWidget_exclude_list.sortByColumn(0, QtCore.Qt.SortOrder.AscendingOrder)
+        self.ui.tableWidget_exclude_list.customContextMenuRequested.connect(self.exclude_list_table_menu)
+        self.fill_exclude_list_table()
         # Word cloud default stopwords based on default language
         index = self.ui.comboBox_stopwords.findText(self.app.settings['language'],
                                                    QtCore.Qt.MatchFlag.MatchEndsWith)
@@ -229,6 +287,7 @@ class ViewCharts(QDialog):
         self.ui.comboBox_stopwords.setCurrentIndex(index)
 
         self.ui.pushButton_preview.setIcon(qta.icon('mdi6.play'))
+        self.ui.pushButton_preview.pressed.connect(self.renew_wordcloud_arrangement)
         self.ui.pushButton_preview.pressed.connect(self.refresh_preview)
         self.ui.pushButton_export_png.setIcon(qta.icon('mdi6.image-outline'))
         self.ui.pushButton_export_png.pressed.connect(self.export_png)
@@ -238,7 +297,21 @@ class ViewCharts(QDialog):
         self.ui.pushButton_export_excel.pressed.connect(self.export_excel)
         self.ui.pushButton_open_browser.setIcon(qta.icon('mdi6.open-in-new'))
         self.ui.pushButton_open_browser.pressed.connect(self.open_in_browser)
+        self.ui.pushButton_copy_image.setIcon(qta.icon('mdi6.content-copy'))
+        self.ui.pushButton_copy_image.clicked.connect(self.copy_image_to_clipboard)
         self.set_export_buttons_enabled(False)
+        self.ui.pushButton_segments_odt.setIcon(qta.icon('mdi6.file-document-outline'))
+        self.ui.pushButton_segments_excel.setIcon(qta.icon('mdi6.file-excel-outline'))
+        self.ui.pushButton_segments_excel.clicked.connect(self.export_segments_excel)
+        self.segments_panel = ChartSegmentsPanel(self.app, self.ui.textEdit_chart_segments,
+                                                 self.ui.label_chart_segments, self)
+        self.ui.pushButton_segments_odt.clicked.connect(self.segments_panel.export_odt)
+        self.side_pane_size = 0  # Last width of the side pane, 0 until it is shown
+        self.ui.splitter_preview.setCollapsible(0, False)
+        self.ui.splitter_preview.splitterMoved.connect(self.side_pane_resized)
+        self.ui.pushButton_side_pane.clicked.connect(self.show_or_hide_side_pane)
+        self.clear_side_pane()
+        self.set_side_pane_visible(False)
         # A change of options does not redraw the chart, the Preview button does
         for combo in (self.ui.comboBox_coders, self.ui.comboBox_file, self.ui.comboBox_case,
                       self.ui.comboBox_category, self.ui.comboBox_parent_code,
@@ -249,7 +322,7 @@ class ViewCharts(QDialog):
                           self.ui.lineEdit_width, self.ui.lineEdit_height):
             line_edit.textChanged.connect(self.mark_preview_stale)
         self.ui.checkBox_reverse_range.stateChanged.connect(self.mark_preview_stale)
-        self.ribbon = RibbonBar(self.ui.groupBox_ribbon)
+        self.ribbon = RibbonBar(self.ui.groupBox_ribbon, icon_bars=(self.ui.widget_segments_bar,))
         self.ui.widget_wordcloud.setStyleSheet(card_rules(int(self.app.settings['fontsize'])))
         self.chart_type_changed()
         if getattr(self.app, "project_events", None) is not None:
@@ -288,6 +361,12 @@ class ViewCharts(QDialog):
             return
         changed_tables = set(tables)
         self._refresh_filter_comboboxes(changed_tables)
+        if self.segments_panel.names is not None and changed_tables.intersection(
+                {"code_text", "code_image", "code_av", "code_name", "code_cat", "cases", "case_text", "source",
+                 "attribute", "annotation", "journal"}):
+            if source is not self.segments_panel:
+                self.segments_panel.get_coded_segments_all_files()
+            self.mark_preview_stale()
         if not changed_tables.intersection({"attribute", "attribute_type"}):
             return
         self._refresh_attribute_controls()
@@ -350,10 +429,13 @@ class ViewCharts(QDialog):
         limiter_visible = chart in ("", "heatmap")
         self.ui.label_upper_count.setVisible(limiter_visible)
         self.ui.lineEdit_count_limiter.setVisible(limiter_visible)
+        for widget in (self.ui.label_font_size, self.ui.comboBox_font_size):
+            widget.setVisible(chart != "wordcloud")
         orientation_visible = chart in ("bar", "stacked")
         self.ui.label_orientation.setVisible(orientation_visible)
         self.ui.comboBox_orientation.setVisible(orientation_visible)
         self.update_relation_rows()
+        self.update_exclude_list_table_state()
         self.mark_preview_stale()
 
     def chart_data_changed(self):
@@ -361,6 +443,7 @@ class ViewCharts(QDialog):
         some combinations, and mark the preview as stale. """
 
         self.update_relation_rows()
+        self.update_exclude_list_table_state()
         self.mark_preview_stale()
 
     def update_relation_rows(self):
@@ -462,6 +545,8 @@ class ViewCharts(QDialog):
             self.show_preview_message(_("Select a chart type and data to preview."))
             return
         self._refreshing = True
+        self.segment_source = None
+        self.clear_side_pane()
         self.setCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             self.current_data_csv = None
@@ -471,14 +556,17 @@ class ViewCharts(QDialog):
                 if png_path is None:
                     self.show_preview_message(_("No coded text found for the current selection."))
                 else:
-                    self.current_chart_info = self._describe_chart(self.owner_and_subtitle_helper()[1])
+                    self.current_chart_info = (self._describe_chart(self.owner_and_subtitle_helper()[1])
+                                               + self._describe_exclude_list())
+                    self.segment_source = self._segment_source_of_chart(chart, data)
                     self.display_wordcloud(png_path)
             else:
                 fig = self.build_current_figure(chart, data)
-                if fig is None:
+                if fig is None or self._has_only_zeros(fig):
                     self.show_preview_message(_("No data to display for the current selection."))
                 else:
                     self.current_chart_info = self._describe_chart(fig.layout.title.text)
+                    self.segment_source = self._segment_source_of_chart(chart, data, fig)
                     if self.ui.checkBox_grayscale.isChecked():
                         fig = self._grayscale_figure(fig)
                     self.display_figure(self._apply_title_style(fig))
@@ -549,6 +637,15 @@ class ViewCharts(QDialog):
         return None
 
     @staticmethod
+    def _has_only_zeros(fig):
+        """ A pie or a sankey without any value, e.g. with a count cut off of 0, has nothing to draw. """
+
+        trace = fig.data[0]
+        if trace.type not in ("pie", "sankey"):
+            return False
+        return not any(trace.values if trace.type == "pie" else trace.link.value)
+
+    @staticmethod
     def _chart_export_name(chart, data):
         """ Suggested file name of an exported chart, without extension, e.g. Pie_chart_code_count. """
 
@@ -599,13 +696,25 @@ class ViewCharts(QDialog):
         fig.update_yaxes(automargin=True)
         return fig
 
+    def preview_font_size(self):
+        """ Points of the labels of the chart, as listed in the .ui. """
+
+        return int(self.ui.comboBox_font_size.currentText())
+
+    def redraw_preview_with_font_size(self):
+        """ Draw the chart shown again with the font size selected, without reading its data again. """
+
+        if self.current_fig is not None:
+            self.display_figure(self.current_fig)
+
     def display_figure(self, fig):
         """ Draw a plotly figure in the preview, as a static picture. """
 
-        needed_w, needed_h = preferred_size(fig)
+        font_size = self.preview_font_size()
+        needed_w, needed_h = preferred_size(fig, font_size)
         width = max(self.ui.stackedWidget_preview.width() - 4, needed_w, 400)
         height = max(self.ui.stackedWidget_preview.height() - 4, needed_h, 300)
-        figure = matplotlib_figure(fig, width / 100, height / 100)
+        figure = matplotlib_figure(fig, width / 100, height / 100, font_size)
         self.current_fig = fig
         self.current_wordcloud_png = None
         self._show_preview_canvas(figure, needed_w, needed_h)
@@ -613,10 +722,15 @@ class ViewCharts(QDialog):
     def display_wordcloud(self, png_path):
         """ Show the word cloud image in the preview. """
 
-        figure = image_figure(png_path)
+        figure = image_figure(png_path, word_boxes=self.current_word_boxes)
         self.current_fig = None
         self.current_wordcloud_png = png_path
         self._show_preview_canvas(figure, 0, 0)
+        if self.exclude_list_applies():
+            self.preview_canvas.setToolTip(
+                _("Click on a word to see its segments, right click to exclude or hide it"))
+            self.preview_canvas.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+            self.preview_canvas.customContextMenuRequested.connect(self.wordcloud_menu)
 
     def _show_preview_canvas(self, figure, minimum_width, minimum_height):
         """ Put a matplotlib figure in the preview area, in place of the previous one.
@@ -627,9 +741,180 @@ class ViewCharts(QDialog):
             self.preview_canvas.deleteLater()
         self.preview_canvas = FigureCanvas(figure)
         self.preview_canvas.setMinimumSize(minimum_width, minimum_height)
+        if self.segment_source is not None:
+            self.preview_canvas.setToolTip(_("Click to see the coded segments"))
+            self.preview_canvas.mpl_connect("button_press_event", self.chart_clicked)
+            self.preview_canvas.mpl_connect("motion_notify_event", self.show_hand_over_chart_marks)
         self.ui.verticalLayout_preview.addWidget(self.preview_canvas)
         self.ui.stackedWidget_preview.setCurrentWidget(self.ui.page_preview_chart)
         self.set_export_buttons_enabled(True)
+
+    # --- coded segments of the chart ---
+
+    def _segment_source_of_chart(self, chart, data, fig=None):
+        """ What the marks of the chart just built stand for, with the filters in use.
+        Args:
+            chart : String chart type key
+            data : String data key, or attribute name for the attribute charts
+            fig : plotly Figure, None for a word cloud
+        Returns: ChartSegmentSource """
+
+        if chart in ("attr_char", "attr_num"):
+            grouper = "file" if self.ui.radioButton_file.isChecked() else "case"
+            return AttributeSource({}, grouper=grouper, group_ids=self._ids_of_group_names(grouper), attribute=data)
+        file_filter = self.get_file_ids()[1]
+        options = {'cids_of_name': {c['name']: {c['cid']} for c in self.codes},
+                   'owner': self.owner_and_subtitle_helper()[0], 'file_filter': file_filter,
+                   'text_filter': self._inside_case_text_sql()}
+        if chart == "wordcloud" and data != "code_cloud":
+            return self._word_source(data, options)
+        if chart == "timeline":
+            return HistorySource(**options)
+        if chart == "sankey":
+            labels = fig.data[0].node.label
+            options['links'] = tuple((labels[source], labels[target]) for source, target
+                                     in zip(fig.data[0].link.source, fig.data[0].link.target))
+        if data in ("cooccur", "Cooccurrence"):
+            return SegmentPairSource(**options)
+        if data == "mx_relations":
+            gap = self.ui.lineEdit_proximity.text()
+            return SegmentPairSource(**options, relations=frozenset(self.selected_relation_types()),
+                                     largest_gap=int(gap) if gap.isdigit() else 0)
+        volumes = {'chars': ("ctid",), 'area': ("imid",), 'av': ("avid",)}
+        groupers = {'files_by_codes': "file", 'codes_by_files': "file", 'cases_by_codes': "case",
+                    'codes_by_cases': "case", 'mx_file': "file", 'mx_file_pct': "file", 'mx_case': "case",
+                    'mx_case_pct': "case", 'File': "file", 'Case': "case", 'code_file': "file", 'code_case': "case"}
+        if data in volumes:
+            options['segment_types'] = volumes[data]
+        if data in groupers:
+            options['grouper'] = groupers[data]
+            options['group_ids'] = self._ids_of_group_names(groupers[data])
+            options['code_is_first'] = data not in ("codes_by_files", "codes_by_cases")
+        elif chart in ("sunburst", "treemap", "icicle", "sankey"):
+            options['cids_of_name'] = self._cids_of_hierarchy_names()
+            options['code_is_first'] = False  # The target of a sankey link is what its width counts
+            options['links'] = ()
+        return ChartSegmentSource(**options)
+
+    def _ids_of_group_names(self, grouper):
+        """ {file or case name: id}. """
+
+        groups = self.app.get_filenames() if grouper == "file" else self.app.get_casenames()
+        return {group['name']: group['id'] for group in groups}
+
+    def _cids_of_hierarchy_names(self):
+        """ {code or category name: cids whose codings it adds up, with those of its sub-codes and sub-categories}. """
+
+        sub_codes, codes_of_category, sub_categories = {}, {}, {}
+        for code_ in self.codes:
+            sub_codes.setdefault(code_.get('supercid'), []).append(code_['cid'])
+            codes_of_category.setdefault(code_['catid'], []).append(code_['cid'])
+        for category in self.categories:
+            sub_categories.setdefault(category['supercatid'], []).append(category['catid'])
+
+        def with_descendants(ids, children):
+            found, pending = set(), list(ids)
+            while pending:
+                id_ = pending.pop()
+                if id_ not in found:
+                    found.add(id_)
+                    pending += children.get(id_, [])
+            return found
+
+        cids_of_name = {c['name']: with_descendants([c['cid']], sub_codes) for c in self.codes}
+        for category in self.categories:
+            catids = with_descendants([category['catid']], sub_categories)
+            cids = [cid for catid in catids for cid in codes_of_category.get(catid, [])]
+            cids_of_name[category['name']] = with_descendants(cids, sub_codes)
+        return cids_of_name
+
+    def _word_source(self, data, options):
+        """ Where the words of a word cloud come from, the same texts as _gather_wordcloud_text.
+        Args:
+            data : String data key
+            options : dictionary of ChartSegmentSource fields """
+
+        notes = []
+        if data in ("code_memos", "all_memos"):
+            notes = [(_("Code"), [(c['name'], c['memo']) for c in self.codes]),
+                     (_("Category"), [(c['name'], c['memo']) for c in self.categories])]
+        if data == "all_memos":
+            file_filter = options['file_filter']
+            in_files = f" and source.id{file_filter}" if file_filter != "" else ""
+            notes += [(_("File"), "select name, memo from source where memo is not null" + in_files),
+                      (_("Case"), "select name, memo from cases where memo is not null"),
+                      (_("Annotation"), "select source.name, annotation.memo from annotation join source on "
+                                        "source.id=annotation.fid where annotation.owner glob ?" + in_files),
+                      (_("Journal"), "select name, jentry from journal where owner glob ?")]
+        if data == "coded_text":
+            options['segment_types'] = ("ctid",)
+        return WordSource(**options, texts=data, notes=tuple(notes))
+
+    def show_hand_over_chart_marks(self, event):
+        """ The pointer turns into a hand over a bar, slice or cell that can be clicked. """
+
+        if self.preview_canvas.figure.names_at(event) is None:
+            self.preview_canvas.unsetCursor()
+        else:
+            self.preview_canvas.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+
+    def chart_clicked(self, event):
+        """ Show the coded segments of the bar, slice or cell clicked, at the right of the chart. """
+
+        if event.button != 1 or event.dblclick:
+            return
+        names = self.preview_canvas.figure.names_at(event)
+        if names is None:
+            return
+        self.setCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            self.segments_panel.show_segments_of_mark(self.segment_source, names)
+        finally:
+            self.unsetCursor()
+        self._set_segment_export_buttons_enabled(True)
+        if self.ui.widget_chart_segments.isHidden():
+            self.set_side_pane_visible(True)
+
+    def show_or_hide_side_pane(self):
+        """ The Side pane button. The coded segments stay in the pane while it is hidden. """
+
+        self.set_side_pane_visible(self.ui.widget_chart_segments.isHidden())
+
+    def set_side_pane_visible(self, visible):
+        """ Show the side pane with its last width, or hide it. """
+
+        width = self.ui.splitter_preview.width()
+        if visible:
+            pane_width = self.side_pane_size if 0 < self.side_pane_size < width else width * 2 // 5
+            chart_width = width - pane_width - self.ui.splitter_preview.handleWidth()
+            set_splitter_sizes(self.ui.splitter_preview, [chart_width, pane_width])
+        else:
+            set_splitter_sizes(self.ui.splitter_preview, [width, 0])
+        self._update_side_pane_icon()
+
+    def side_pane_resized(self):
+        """ The divider was dragged: remember the width, or hide the pane when it has none left. """
+
+        hide_collapsed_end_panes(self.ui.splitter_preview)
+        if not self.ui.widget_chart_segments.isHidden():
+            self.side_pane_size = self.ui.splitter_preview.sizes()[1]
+        self._update_side_pane_icon()
+
+    def _update_side_pane_icon(self):
+        """ Same icons as the side pane of Code text. """
+
+        icon = 'mdi6.arrow-expand-left' if self.ui.widget_chart_segments.isHidden() else 'mdi6.arrow-collapse-right'
+        self.ui.pushButton_side_pane.setIcon(qta.icon(icon, options=[{'scale_factor': 1.3}]))
+
+    def clear_side_pane(self):
+        """ Empty the side pane, its segments belong to the previous chart. """
+
+        self.segments_panel.clear_segments()
+        self._set_segment_export_buttons_enabled(False)
+
+    def _set_segment_export_buttons_enabled(self, enabled):
+        self.ui.pushButton_segments_odt.setEnabled(enabled)
+        self.ui.pushButton_segments_excel.setEnabled(enabled)
 
     def show_preview_message(self, message):
         """ Show a short message in place of the chart. """
@@ -648,6 +933,36 @@ class ViewCharts(QDialog):
         self.ui.pushButton_export_html.setEnabled(enabled and self.current_fig is not None)
         self.ui.pushButton_export_excel.setEnabled(enabled)
         self.ui.pushButton_open_browser.setEnabled(enabled)
+        self.ui.pushButton_copy_image.setEnabled(enabled)
+
+    def _figure_for_image(self):
+        """ The chart drawn again at a fixed size, so its image does not depend on the size of the window.
+        Returns: matplotlib Figure, and its dots per inch, fewer for a very large chart """
+
+        font_size = self.preview_font_size()
+        needed_w, needed_h = preferred_size(self.current_fig, font_size)
+        width, height = max(12.0, needed_w / 100), max(8.0, needed_h / 100)
+        dpi = min(200.0, math.sqrt(MAX_IMAGE_PIXELS / (width * height)), MAX_IMAGE_SIDE / max(width, height))
+        return matplotlib_figure(self.current_fig, width, height, font_size), dpi
+
+    def copy_image_to_clipboard(self):
+        """ Copy the chart of the preview to the clipboard, the same image as the png export. """
+
+        if self.current_wordcloud_png is not None:
+            image = QtGui.QImage(self.current_wordcloud_png)
+        elif self.current_fig is not None:
+            figure, dpi = self._figure_for_image()
+            figure.set_dpi(dpi)
+            canvas = FigureCanvasAgg(figure)
+            canvas.draw()
+            width, height = canvas.get_width_height()
+            image = QtGui.QImage(canvas.buffer_rgba(), width, height, 4 * width,
+                                 QtGui.QImage.Format.Format_RGBA8888).convertToFormat(QtGui.QImage.Format.Format_RGB32)
+        else:
+            return
+        QtWidgets.QApplication.clipboard().setImage(image)
+        button = self.ui.pushButton_copy_image
+        QtWidgets.QToolTip.showText(button.mapToGlobal(QtCore.QPoint(0, button.height())), _("Copied to clipboard"), button)
 
     def export_png(self):
         """ Export the chart of the preview as a png image. """
@@ -661,10 +976,8 @@ class ViewCharts(QDialog):
             if self.current_wordcloud_png is not None:
                 shutil.copyfile(self.current_wordcloud_png, file_path)
             else:
-                # Drawn again at a fixed size, so the image does not depend on the size of the window
-                needed_w, needed_h = preferred_size(self.current_fig)
-                figure = matplotlib_figure(self.current_fig, max(12.0, needed_w / 100), max(8.0, needed_h / 100))
-                figure.savefig(file_path, dpi=200)
+                figure, dpi = self._figure_for_image()
+                figure.savefig(file_path, dpi=dpi)
         except OSError as err:
             logger.error(err)
             Message(self.app, _("Error"), str(err), "warning").exec()
@@ -698,27 +1011,21 @@ class ViewCharts(QDialog):
             return
         exported = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
         info = self.current_chart_info + [[_("Project"), self.app.project_name], [_("Exported"), exported]]
-        workbook = openpyxl.Workbook()
-        workbook.remove(workbook.active)
-        for sheet_name, headers, rows in tables + [("Info", [], info)]:
-            sheet = workbook.create_sheet(sheet_name)
-            if headers:
-                sheet.append([self._spreadsheet_value(header) for header in headers])
-                for cell in sheet[1]:
-                    cell.font = Font(bold=True)
-                sheet.freeze_panes = "A2"
-            for row in rows:
-                sheet.append([self._spreadsheet_value(value) for value in row])
-            for index, column in enumerate(sheet.columns, 1):
-                longest = max((len(str(cell.value)) for cell in column[:200] if cell.value is not None), default=0)
-                sheet.column_dimensions[get_column_letter(index)].width = min(max(longest + 2, 8), 60)
-        try:
-            workbook.save(file_path)
-        except OSError as err:
-            logger.error(err)
-            Message(self.app, _("Error"), str(err), "warning").exec()
+        if save_tables_as_workbook(self.app, file_path, tables + [("Info", [], info)]):
+            Message(self.app, _("Chart data exported"), file_path).exec()
+
+    def export_segments_excel(self):
+        """ Export the coded segments of the panel as a spreadsheet. """
+
+        table = self.segments_panel.spreadsheet_table()
+        file_path = select_file_to_save(self.app, f"{self.current_chart_name}_segments.xlsx")
+        if not file_path:
             return
-        Message(self.app, _("Chart data exported"), file_path).exec()
+        exported = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        info = self.current_chart_info + [[_("Content"), self.ui.label_chart_segments.text()],
+                                          [_("Project"), self.app.project_name], [_("Exported"), exported]]
+        if save_tables_as_workbook(self.app, file_path, [table, ("Info", [], info)]):
+            Message(self.app, _("Coded segments exported"), file_path).exec()
 
     @staticmethod
     def _spreadsheet_value(value):
@@ -937,11 +1244,7 @@ function downloadCsv() {{
         """ Determina de forma segura qué archivo de exclusión enviar a la Nube de Palabras.
         Determine which stopwords file to send to the Word Cloud. """
 
-        # 1. Si el usuario subió uno manualmente (botón Stop Words), tiene prioridad
-        if self.stopwords_filepath:
-            return self.stopwords_filepath
-        
-        # 2. Get language code or "" from combobox. Obtener el código de idioma (ej. "es") del combo box
+        # 1. Get language code or "" from combobox. Obtener el código de idioma (ej. "es") del combo box
         idx = self.ui.comboBox_stopwords.currentIndex()
         lang_code = self.ui.comboBox_stopwords.itemData(idx)
         if lang_code:
@@ -963,7 +1266,7 @@ function downloadCsv() {{
             if Path(example_file).exists():
                 return example_file
 
-        # 3. FALLBACK: Prevenir crashes creando un archivo temporal vacío si no hay nada seleccionado
+        # 2. FALLBACK: Prevenir crashes creando un archivo temporal vacío si no hay nada seleccionado
         fallback_file = Path(tempfile.gettempdir()) / "qc_vacio_seguridad.txt"  # 
         if not Path(fallback_file).exists():
             try:
@@ -1065,22 +1368,6 @@ function downloadCsv() {{
         self._show_attributes_filter()
         self.case_id = -1
 
-    def set_stopwords_filepath(self):
-        """ Set stopwords from a user selected file for the word cloud.
-         This overrides existing stops words in the simple stopwords,
-         and overrides stops words file in .qualcoder configuration folder."""
-
-        stopwords_filepath = select_file_to_open(self.app, _('Select stopwords file'), "Text Files (*.txt)")
-        if stopwords_filepath == "":
-            self.stopwords_filepath = None
-            self.ui.pushButton_stopwords.setIcon(QIcon())
-            # Si se cancela, resetear al combo box por defecto
-            return
-        self.stopwords_filepath = stopwords_filepath
-        self.ui.pushButton_stopwords.setToolTip(stopwords_filepath)
-        self.ui.pushButton_stopwords.setIcon(qta.icon('mdi6.file-check-outline', options=[{'scale_factor': 1.3}]))
-        self.mark_preview_stale()
-
     def get_file_ids(self):
         """ Get file ids based on file selection or case selection.
         Also returns attribute-selected file ids.
@@ -1132,6 +1419,12 @@ function downloadCsv() {{
         return (f" and exists (select 1 from case_text where case_text.caseid={int(self.case_id)} "
                 f"and case_text.fid={alias}.fid and {alias}.pos0 >= case_text.pos0 "
                 f"and {alias}.pos1 <= case_text.pos1)")
+
+    def _only_selected_case_sql(self):
+        """ Sql condition that leaves out the other cases that share text or files with the selected case.
+        Empty when no case is selected. Call after get_file_ids. """
+
+        return f" and cases.caseid={int(self.case_id)}" if self.case_id > 0 else ""
 
     def get_selected_categories_and_codes(self):
         """ The base state contains all categories and codes.
@@ -1225,17 +1518,18 @@ function downloadCsv() {{
     def owner_and_subtitle_helper(self):
         """ Create subtitle with owner, selected files, cases, attributes
          return:
-            String owner
+            String owner as an sql glob pattern, * for all the coders
             String subtitle of owner, category, case selected
          """
 
         subtitle = "<br><sup>"
         owner = self.ui.comboBox_coders.currentText()
         if owner == "":
-            owner = '%'
+            owner = '*'
             subtitle += _("Coders: all") + " "
         else:
             subtitle += _("Coder: ") + owner + " "
+            owner = re.sub(r"([*?\[])", r"[\1]", owner)  # Characters with a meaning for glob, taken as they are
         if self.ui.comboBox_category.currentText() != "":
             subtitle += _("Category: ") + self.ui.comboBox_category.currentText() + " "
         if self.ui.comboBox_parent_code.currentText() != "":
@@ -1298,7 +1592,7 @@ function downloadCsv() {{
             height = 600
             self.ui.lineEdit_height.setText("600")
         try:
-            max_words = int(self.ui.lineEdit_max_words.text())
+            max_words = max(1, int(self.ui.lineEdit_max_words.text()))
         except ValueError:
             max_words = 200
             self.ui.lineEdit_max_words.setText("200")
@@ -1306,13 +1600,20 @@ function downloadCsv() {{
         ngrams = int(self.ui.comboBox_ngrams.currentText())
         stopwords_path = str(self.get_selected_stopwords_path())  # Must be string object for wordcloud
         mask = self._wordcloud_mask(self.ui.comboBox_wordcloud_shape.currentData(), width, height)
+        excluded_words, hidden_words = [], []
+        if self.exclude_list_applies():
+            excluded_words = self.exclude_list.excluded
+            hidden_words = self.exclude_list.hidden
         self._preview_counter += 1
         filepath = str(Path(self.temp_folder.name) / f"wordcloud_{self._preview_counter}.png")
         cloud = Wordcloud(self.app, text, width=width, height=height, max_words=max_words,
                           background_color=background, text_color=foreground, reverse_colors=reverse_colors,
                           ngrams=ngrams, stopwords_filepath2=stopwords_path, save_filepath=filepath,
-                          open_in_browser=False, mask=mask, frequencies=frequencies, color_map=color_map)
+                          open_in_browser=False, mask=mask, frequencies=frequencies, color_map=color_map,
+                          excluded_words=excluded_words, hidden_words=hidden_words,
+                          random_state=self.wordcloud_arrangement)
         self.current_wordcloud_words = cloud.shown_words
+        self.current_word_boxes = cloud.word_boxes
         if not Path(filepath).exists():
             return None
         if self.ui.checkBox_grayscale.isChecked():
@@ -1320,6 +1621,146 @@ function downloadCsv() {{
             Image.open(filepath).convert('L').save(filepath)
         self.current_chart_name = "QualCoder_Wordcloud"
         return filepath
+
+    # --- excluded and hidden words ---
+
+    def exclude_list_applies(self):
+        """ The list works with single words, not with n-grams nor with the names of a code cloud. """
+
+        return (self.current_chart_type_key() == "wordcloud" and self.current_chart_data_key() != "code_cloud"
+                and self.ui.comboBox_ngrams.currentText() == "1")
+
+    def update_exclude_list_table_state(self):
+        """ The table and its buttons are disabled when the list is not used. """
+
+        for widget in (self.ui.tableWidget_exclude_list, self.ui.pushButton_add_word, self.ui.pushButton_stopwords,
+                       self.ui.pushButton_export_exclude_list):
+            widget.setEnabled(self.exclude_list_applies())
+
+    def renew_wordcloud_arrangement(self):
+        """ The words take other places in the next cloud. """
+
+        self.wordcloud_arrangement = random.randrange(2 ** 32)
+
+    def fill_exclude_list_table(self):
+        table = self.ui.tableWidget_exclude_list
+        labels = {EXCLUDED: _("Excluded"), HIDDEN: _("Hidden")}
+        table.setSortingEnabled(False)  # Sorting would move the rows while they are filled
+        words = self.exclude_list.words()
+        table.setRowCount(len(words))
+        for row, (word, status) in enumerate(words.items()):
+            table.setItem(row, 0, QtWidgets.QTableWidgetItem(word))
+            table.setItem(row, 1, QtWidgets.QTableWidgetItem(labels[status]))
+        table.setSortingEnabled(True)
+
+    def wordcloud_menu(self, position):
+        """ Context menu of a word of the cloud, to exclude or hide it. """
+
+        canvas = self.preview_canvas
+        event = MouseEvent("button_press_event", canvas, *canvas.mouseEventCoords(QtCore.QPointF(position)))
+        names = canvas.figure.names_at(event)
+        if names is None or not self.exclude_list_applies():
+            return
+        word = names[0]
+        menu = QtWidgets.QMenu(self)
+        menu.setToolTipsVisible(True)
+        action_exclude = menu.addAction(_("Exclude: ") + word)
+        action_exclude.setToolTip(_("Not counted, as a stop word. Another word can take its place."))
+        action_hide = menu.addAction(_("Hide: ") + word)
+        action_hide.setToolTip(_("Not drawn until Charts is opened again. No other word takes its place."))
+        action = menu.exec(canvas.mapToGlobal(position))
+        if action is None:
+            return
+        if action == action_exclude:
+            self._change_exclude_list(self.exclude_list.exclude, [word])
+        else:
+            self._change_exclude_list(self.exclude_list.hide, word)
+
+    def exclude_list_table_menu(self, position):
+        """ Context menu of the table of excluded and hidden words. """
+
+        table = self.ui.tableWidget_exclude_list
+        if table.itemAt(position) is None:
+            return
+        menu = QtWidgets.QMenu(self)
+        action_remove = menu.addAction(_("Remove from list"))
+        if menu.exec(table.viewport().mapToGlobal(position)) != action_remove:
+            return
+        words = {table.item(index.row(), 0).text() for index in table.selectionModel().selectedRows()}
+        self._change_exclude_list(self.exclude_list.remove, words)
+
+    def add_excluded_word(self):
+        """ Type a word to exclude. """
+
+        text, ok = QtWidgets.QInputDialog.getText(self, _("Add word"), _("Word to exclude:"))
+        if not ok or text.strip() == "":
+            return
+        word = single_word(text)
+        if word == "":
+            Message(self.app, _("Add word"), _("Type a single word.")).exec()
+            return
+        self._change_exclude_list(self.exclude_list.exclude, [word])
+
+    def import_stopwords(self):
+        """ Add the stop words of a text file to the list of the project. """
+
+        file_path = select_file_to_open(self.app, _("Select stopwords file"), "Text Files (*.txt)")
+        if file_path == "":
+            return
+        try:
+            words, skipped = read_words_file(file_path)
+        except OSError as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return
+        before = len(self.exclude_list.excluded)
+        if words and not self._change_exclude_list(self.exclude_list.exclude, words):
+            return
+        msg = _("Words added: ") + str(len(self.exclude_list.excluded) - before)
+        if skipped:
+            msg += "\n" + _("Lines skipped, not a single word: ") + str(skipped)
+        Message(self.app, _("Import stop words"), msg).exec()
+
+    def export_exclude_list(self):
+        """ Export the excluded words as a text file that can be imported in another project. """
+
+        if not self.exclude_list.excluded:
+            Message(self.app, _("Export"), _("There are no excluded words.")).exec()
+            return
+        file_path = select_file_to_save(self.app, "exclude_list.txt")
+        if not file_path:
+            return
+        try:
+            self.exclude_list.export_words(file_path)
+        except OSError as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return
+        Message(self.app, _("List exported"), file_path).exec()
+
+    def _change_exclude_list(self, change, *args):
+        """ Save a change of the list and draw again the cloud shown.
+        Returns: True when saved, the user has been told otherwise """
+
+        try:
+            change(*args)
+        except OSError as err:
+            logger.error(err)
+            Message(self.app, _("Error"), str(err), "warning").exec()
+            return False
+        self.fill_exclude_list_table()
+        if self.current_wordcloud_png is not None and self.exclude_list_applies():
+            self.refresh_preview()
+        return True
+
+    def _describe_exclude_list(self):
+        """ Rows with the words left out of the cloud, for the exported data. """
+
+        if not self.exclude_list_applies():
+            return []
+        rows = [[_("Excluded words"), ", ".join(sorted(self.exclude_list.excluded))],
+                [_("Hidden words"), ", ".join(sorted(self.exclude_list.hidden))]]
+        return [row for row in rows if row[1] != ""]
 
     def _gather_wordcloud_text(self, data_key):
         """ Text for the word cloud, by data source.
@@ -1339,9 +1780,9 @@ function downloadCsv() {{
         values = []
         if data_key in ("coded_text",):
             for c in self.codes:
-                sql = "select seltext from code_text where cid=? and owner like ?"
+                sql = "select seltext from code_text where cid=? and owner glob ?"
                 if file_ids != "":
-                    sql += " and fid" + file_ids
+                    sql += " and fid" + file_ids + self._inside_case_text_sql()
                 cur.execute(sql, [c['cid'], owner])
                 for row in cur.fetchall():  # all segments; fetchone only took the first one
                     if row[0]:
@@ -1355,9 +1796,11 @@ function downloadCsv() {{
                     values.append(category['memo'])
         if data_key in ("coded_memos", "all_memos"):
             for table, fid_col in (("code_text", "fid"), ("code_image", "id"), ("code_av", "id")):
-                sql = f"select cid, memo from {table} where memo is not null and memo != '' and owner like ?"
+                sql = f"select cid, memo from {table} where memo is not null and memo != '' and owner glob ?"
                 if file_ids != "":
                     sql += f" and {fid_col}" + file_ids
+                if table == "code_text":
+                    sql += self._inside_case_text_sql()
                 cur.execute(sql, [owner])
                 for cid, memo in cur.fetchall():
                     if cid in allowed_cids:
@@ -1370,12 +1813,12 @@ function downloadCsv() {{
             values += [row[0] for row in cur.fetchall()]
             cur.execute("select memo from cases where memo is not null and memo != ''")
             values += [row[0] for row in cur.fetchall()]
-            sql = "select memo from annotation where memo is not null and memo != '' and owner like ?"
+            sql = "select memo from annotation where memo is not null and memo != '' and owner glob ?"
             if file_ids != "":
                 sql += " and fid" + file_ids
             cur.execute(sql, [owner])
             values += [row[0] for row in cur.fetchall()]
-            cur.execute("select jentry from journal where jentry is not null and jentry != '' and owner like ?",
+            cur.execute("select jentry from journal where jentry is not null and jentry != '' and owner glob ?",
                         [owner])
             values += [row[0] for row in cur.fetchall()]
         return " ".join(values)
@@ -1389,7 +1832,7 @@ function downloadCsv() {{
         cur = self.app.conn.cursor()
         counts = {}
         for table, fid_col in (("code_text", "fid"), ("code_image", "id"), ("code_av", "id")):
-            sql = f"select cid, count(*) from {table} where owner like ?"
+            sql = f"select cid, count(*) from {table} where owner glob ?"
             if file_ids != "":
                 sql += f" and {fid_col}" + file_ids
             if table == "code_text":
@@ -1509,28 +1952,30 @@ function downloadCsv() {{
             # Text codings inside the text portion assigned to each case, as in the pie and bar charts
             sql = "select cases.name from cases join (select distinct case_text.caseid, code_text.ctid from case_text " \
                   "join code_text on code_text.fid=case_text.fid and code_text.pos0 >= case_text.pos0 " \
-                  "and code_text.pos1 <= case_text.pos1 where code_text.cid=? and code_text.owner like ?"
+                  "and code_text.pos1 <= case_text.pos1 where code_text.cid=? and code_text.owner glob ?"
             if file_ids != "":
-                sql += " and code_text.fid" + file_ids
-            sql += ") coded on coded.caseid=cases.caseid order by cases.name asc"
+                sql += " and code_text.fid" + file_ids + self._inside_case_text_sql()
+            sql += ") coded on coded.caseid=cases.caseid" + self._only_selected_case_sql() + " order by cases.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_text = cur.fetchall()
             sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
                   " join code_image on code_image.id=case_text.fid where \
-             cid=? and code_image.owner like ? order by cases.name asc"
+             cid=? and code_image.owner glob ? order by cases.name asc"
             if file_ids != "":
                 sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
                       "join code_image on code_image.id=case_text.fid where " \
-                      "cid=? and code_image.owner like ? and code_image.id" + file_ids + " order by cases.name asc"
+                      "cid=? and code_image.owner glob ? and code_image.id" + file_ids + self._only_selected_case_sql() + \
+                      " order by cases.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_image = cur.fetchall()
             sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
             " join code_av on case_text.fid=code_av.id where \
-            cid=? and code_av.owner like ? order by cases.name asc"
+            cid=? and code_av.owner glob ? order by cases.name asc"
             if file_ids != "":
                 sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
                 "join code_av on code_av.id=case_text.fid where " \
-                "cid=? and code_av.owner like ? and code_av.id" + file_ids + " order by cases.name asc"
+                "cid=? and code_av.owner glob ? and code_av.id" + file_ids + self._only_selected_case_sql() + \
+                      " order by cases.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_av = cur.fetchall()
             file_names_long = []
@@ -1596,28 +2041,30 @@ function downloadCsv() {{
             # Text codings inside the text portion assigned to each case, as in the pie and bar charts
             sql = "select cases.name from cases join (select distinct case_text.caseid, code_text.ctid from case_text " \
                   "join code_text on code_text.fid=case_text.fid and code_text.pos0 >= case_text.pos0 " \
-                  "and code_text.pos1 <= case_text.pos1 where code_text.cid=? and code_text.owner like ?"
+                  "and code_text.pos1 <= case_text.pos1 where code_text.cid=? and code_text.owner glob ?"
             if file_ids != "":
-                sql += " and code_text.fid" + file_ids
-            sql += ") coded on coded.caseid=cases.caseid order by cases.name asc"
+                sql += " and code_text.fid" + file_ids + self._inside_case_text_sql()
+            sql += ") coded on coded.caseid=cases.caseid" + self._only_selected_case_sql() + " order by cases.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_text = cur.fetchall()
             sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
                   " join code_image on code_image.id=case_text.fid where \
-             cid=? and code_image.owner like ? order by cases.name asc"
+             cid=? and code_image.owner glob ? order by cases.name asc"
             if file_ids != "":
                 sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
                       "join code_image on code_image.id=case_text.fid where " \
-                      "cid=? and code_image.owner like ? and code_image.id" + file_ids + " order by cases.name asc"
+                      "cid=? and code_image.owner glob ? and code_image.id" + file_ids + self._only_selected_case_sql() + \
+                      " order by cases.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_image = cur.fetchall()
             sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
             " join code_av on case_text.fid=code_av.id where \
-            cid=? and code_av.owner like ? order by cases.name asc"
+            cid=? and code_av.owner glob ? order by cases.name asc"
             if file_ids != "":
                 sql = "select cases.name from cases join (select distinct caseid, fid from case_text) case_text on cases.caseid = case_text.caseid " \
                 "join code_av on code_av.id=case_text.fid where " \
-                "cid=? and code_av.owner like ? and code_av.id" + file_ids + " order by cases.name asc"
+                "cid=? and code_av.owner glob ? and code_av.id" + file_ids + self._only_selected_case_sql() + \
+                      " order by cases.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_av = cur.fetchall()
             file_names_long = []
@@ -1684,24 +2131,25 @@ function downloadCsv() {{
         counts = []
         for c in self.codes:
             sql = "select source.name from code_text join source on id=code_text.fid where" \
-                  " cid=? and code_text.owner like ? order by source.name asc"
+                  " cid=? and code_text.owner glob ? order by source.name asc"
             if file_ids != "":
                 sql = "select source.name from code_text join source on id=code_text.fid where" \
-                      " cid=? and code_text.owner like ? and fid" + file_ids + " order by source.name asc"
+                      " cid=? and code_text.owner glob ? and fid" + file_ids + self._inside_case_text_sql() + \
+                      " order by source.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_text = cur.fetchall()
             sql = "select source.name from code_image join source on source.id=code_image.id where \
-             cid=? and code_image.owner like ? order by source.name asc"
+             cid=? and code_image.owner glob ? order by source.name asc"
             if file_ids != "":
                 sql = "select source.name from code_image join source on source.id=code_image.id where \
-                 cid=? and code_image.owner like ? and source.id" + file_ids + " order by source.name asc"
+                 cid=? and code_image.owner glob ? and source.id" + file_ids + " order by source.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_image = cur.fetchall()
             sql = "select source.name from code_av join source on source.id=code_av.id where \
-            cid=? and code_av.owner like ? order by source.name asc"
+            cid=? and code_av.owner glob ? order by source.name asc"
             if file_ids != "":
                 sql = "select source.name from code_av join source on source.id=code_av.id where \
-                cid=? and code_av.owner like ? and source.id" + file_ids + " order by source.name asc"
+                cid=? and code_av.owner glob ? and source.id" + file_ids + " order by source.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_av = cur.fetchall()
             file_names_long = []
@@ -1766,24 +2214,25 @@ function downloadCsv() {{
         counts = []
         for c in self.codes:
             sql = "select source.name from code_text join source on id=code_text.fid where" \
-                  " cid=? and code_text.owner like ? order by source.name asc"
+                  " cid=? and code_text.owner glob ? order by source.name asc"
             if file_ids != "":
                 sql = "select source.name from code_text join source on id=code_text.fid where" \
-                      " cid=? and code_text.owner like ? and fid" + file_ids + " order by source.name asc"
+                      " cid=? and code_text.owner glob ? and fid" + file_ids + self._inside_case_text_sql() + \
+                      " order by source.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_text = cur.fetchall()
             sql = "select source.name from code_image join source on source.id=code_image.id where \
-             cid=? and code_image.owner like ? order by source.name asc"
+             cid=? and code_image.owner glob ? order by source.name asc"
             if file_ids != "":
                 sql = "select source.name from code_image join source on source.id=code_image.id where \
-                 cid=? and code_image.owner like ? and source.id" + file_ids + " order by source.name asc"
+                 cid=? and code_image.owner glob ? and source.id" + file_ids + " order by source.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_image = cur.fetchall()
             sql = "select source.name from code_av join source on source.id=code_av.id where \
-            cid=? and code_av.owner like ? order by source.name asc"
+            cid=? and code_av.owner glob ? order by source.name asc"
             if file_ids != "":
                 sql = "select source.name from code_av join source on source.id=code_av.id where \
-                cid=? and code_av.owner like ? and source.id" + file_ids + " order by source.name asc"
+                cid=? and code_av.owner glob ? and source.id" + file_ids + " order by source.name asc"
             cur.execute(sql, [c['cid'], owner])
             res_av = cur.fetchall()
             file_names_long = []
@@ -1834,31 +2283,29 @@ function downloadCsv() {{
         
         for c in self.codes:
             if file_ids == "":
-                sql = "select count(cid) from code_text where cid=? and owner like ?"
+                sql = "select count(cid) from code_text where cid=? and owner glob ?"
                 cur.execute(sql, [c['cid'], owner])
                 res_text = cur.fetchone()
             if file_ids != "" and self.case_id == -1:  
-                sql = "select count(cid) from code_text where cid=? and owner like ? and fid" + file_ids
+                sql = "select count(cid) from code_text where cid=? and owner glob ? and fid" + file_ids
                 cur.execute(sql, [c['cid'], owner])
                 res_text = cur.fetchone()
              # This is for a case selection. Particularly if a portion (or all) of text file(s) are assigned to a case. 
             if file_ids != "" and self.case_id > 0:
                 sql = "select count(code_text.cid) from code_text "
-                sql += "join case_text on case_text.fid=code_text.fid "
-                sql += "where code_text.cid=? and code_text.owner like ? and case_text.caseid=? and case_text.fid " + file_ids + " "
-                sql += "and code_text.pos0 >= case_text.pos0 and code_text.pos1 <= case_text.pos1 "
-                cur.execute(sql, [c['cid'], owner, self.case_id])
+                sql += "where code_text.cid=? and code_text.owner glob ?" + self._inside_case_text_sql()
+                cur.execute(sql, [c['cid'], owner])
                 res_text = cur.fetchone()      
 
-            sql = "select count(cid) from code_image where cid=? and owner like ?"
+            sql = "select count(cid) from code_image where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select count(cid) from code_image where cid=? and owner like ? and id " + file_ids
+                sql = "select count(cid) from code_image where cid=? and owner glob ? and id " + file_ids
 
             cur.execute(sql, [c['cid'], owner])
             res_image = cur.fetchone()
-            sql = "select count(cid) from code_av where cid=? and owner like ?"
+            sql = "select count(cid) from code_av where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select count(cid) from code_av where cid=? and owner like ? and id " + file_ids
+                sql = "select count(cid) from code_av where cid=? and owner glob ? and id " + file_ids
             cur.execute(sql, [c['cid'], owner])
             res_av = cur.fetchone()
             labels.append(c['name'])
@@ -1891,20 +2338,18 @@ function downloadCsv() {{
         case_file_name, file_ids = self.get_file_ids()
         for c in self.codes:
             if file_ids == "":
-                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner like ?"
+                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner glob ?"
                 cur.execute(sql, [c['cid'], owner])
                 res = cur.fetchone()
             if file_ids != "" and self.case_id == -1:
-                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner like ? and fid" + file_ids
+                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner glob ? and fid" + file_ids
                 cur.execute(sql, [c['cid'], owner])
                 res = cur.fetchone()
             # This is for a case selection. Particularly if a portion (or all) of text file(s) are assigned to a case. 
             if file_ids != "" and self.case_id > 0:
                 sql = "select ifnull(sum(code_text.pos1 - code_text.pos0), 0) from code_text "
-                sql += "join case_text on case_text.fid=code_text.fid "
-                sql += "where code_text.cid=? and code_text.owner like ? and case_text.caseid=? and case_text.fid " + file_ids + " "
-                sql += "and code_text.pos0 >= case_text.pos0 and code_text.pos1 <= case_text.pos1 "
-                cur.execute(sql, [c['cid'], owner, self.case_id])
+                sql += "where code_text.cid=? and code_text.owner glob ?" + self._inside_case_text_sql()
+                cur.execute(sql, [c['cid'], owner])
                 res = cur.fetchone()   
 
             labels.append(c['name'])
@@ -1936,9 +2381,9 @@ function downloadCsv() {{
         labels = []
         case_file_name, file_ids = self.get_file_ids()
         for c in self.codes:
-            sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner like ?"
+            sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner like ? and id" + file_ids
+                sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner glob ? and id" + file_ids
             cur.execute(sql, [c['cid'], owner])
             res = cur.fetchone()
             labels.append(c['name'])
@@ -1970,9 +2415,9 @@ function downloadCsv() {{
         labels = []
         case_file_name, file_ids = self.get_file_ids()
         for c in self.codes:
-            sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner like ?"
+            sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner like ? and id" + file_ids
+                sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner glob ? and id" + file_ids
             cur.execute(sql, [c['cid'], owner])
             res = cur.fetchone()
             labels.append(c['name'])
@@ -2006,29 +2451,27 @@ function downloadCsv() {{
         case_file_name, file_ids = self.get_file_ids()
         for c in self.codes:
             if file_ids == "":
-                sql = "select count(cid) from code_text where cid=? and owner like ?"
+                sql = "select count(cid) from code_text where cid=? and owner glob ?"
                 cur.execute(sql, [c['cid'], owner])
                 res_text = cur.fetchone()
             if file_ids != "" and self.case_id == -1:  
-                sql = "select count(cid) from code_text where cid=? and owner like ? and fid" + file_ids
+                sql = "select count(cid) from code_text where cid=? and owner glob ? and fid" + file_ids
                 cur.execute(sql, [c['cid'], owner])
                 res_text = cur.fetchone()
             # This is for a case selection. Particularly if a portion (or all) of text file(s) are assigned to a case. 
             if file_ids != "" and self.case_id > 0:
                 sql = "select count(code_text.cid) from code_text "
-                sql += "join case_text on case_text.fid=code_text.fid "
-                sql += "where code_text.cid=? and code_text.owner like ? and case_text.caseid=? and case_text.fid " + file_ids + " "
-                sql += "and code_text.pos0 >= case_text.pos0 and code_text.pos1 <= case_text.pos1 "
-                cur.execute(sql, [c['cid'], owner, self.case_id])
+                sql += "where code_text.cid=? and code_text.owner glob ?" + self._inside_case_text_sql()
+                cur.execute(sql, [c['cid'], owner])
                 res_text = cur.fetchone()   
-            sql = "select count(cid) from code_image where cid=? and owner like ?"
+            sql = "select count(cid) from code_image where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select count(cid) from code_image where cid=? and owner like ? and id" + file_ids
+                sql = "select count(cid) from code_image where cid=? and owner glob ? and id" + file_ids
             cur.execute(sql, [c['cid'], owner])
             res_image = cur.fetchone()
-            sql = "select count(cid) from code_av where cid=? and owner like ?"
+            sql = "select count(cid) from code_av where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select count(cid) from code_av where cid=? and owner like ? and id" + file_ids
+                sql = "select count(cid) from code_av where cid=? and owner glob ? and id" + file_ids
             cur.execute(sql, [c['cid'], owner])
             res_av = cur.fetchone()
             labels.append(c['name'])
@@ -2058,20 +2501,18 @@ function downloadCsv() {{
         case_file_name, file_ids = self.get_file_ids()
         for c in self.codes:
             if file_ids == "":
-                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner like ?"
+                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner glob ?"
                 cur.execute(sql, [c['cid'], owner])
                 res = cur.fetchone()
             if file_ids != "" and self.case_id == -1:
-                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner like ? and fid" + file_ids
+                sql = "select ifnull(sum(pos1 - pos0), 0) from code_text where cid=? and owner glob ? and fid" + file_ids
                 cur.execute(sql, [c['cid'], owner])
                 res = cur.fetchone()
             # This is for a case selection. Particularly if a portion (or all) of text file(s) are assigned to a case. 
             if file_ids != "" and self.case_id > 0:
                 sql = "select ifnull(sum(code_text.pos1 - code_text.pos0), 0) from code_text "
-                sql += "join case_text on case_text.fid=code_text.fid "
-                sql += "where code_text.cid=? and code_text.owner like ? and case_text.caseid=? and case_text.fid " + file_ids + " "
-                sql += "and code_text.pos0 >= case_text.pos0 and code_text.pos1 <= case_text.pos1 "
-                cur.execute(sql, [c['cid'], owner, self.case_id])
+                sql += "where code_text.cid=? and code_text.owner glob ?" + self._inside_case_text_sql()
+                cur.execute(sql, [c['cid'], owner])
                 res = cur.fetchone()   
             
             labels.append(c['name'])
@@ -2100,9 +2541,9 @@ function downloadCsv() {{
         values = []
         labels = []
         for c in self.codes:
-            sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner like ?"
+            sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner like ? and id" + file_ids
+                sql = "select ifnull(sum(cast(width as int) * cast(height as int)), 0) from code_image where cid=? and owner glob ? and id" + file_ids
             cur.execute(sql, [c['cid'], owner])
             res = cur.fetchone()
             labels.append(c['name'])
@@ -2131,9 +2572,9 @@ function downloadCsv() {{
         labels = []
         cur = self.app.conn.cursor()
         for c in self.codes:
-            sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner like ?"
+            sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner glob ?"
             if file_ids != "":
-                sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner like ? and id" + file_ids
+                sql = "select ifnull(sum(pos1 - pos0), 0) from code_av where cid=? and owner glob ? and id" + file_ids
             cur.execute(sql, [c['cid'], owner])
             res = cur.fetchone()
             labels.append(c['name'])
@@ -2341,34 +2782,32 @@ function downloadCsv() {{
         coded_data = []
         cur = self.app.conn.cursor()
         if file_ids == "":
-            sql_t = "select cid from code_text where owner like ?"
+            sql_t = "select cid from code_text where owner glob ?"
             cur.execute(sql_t, [owner])
             result = cur.fetchall()
         if file_ids != "" and self.case_id == -1:
-            sql_t = "select cid from code_text where owner like ? and fid" + file_ids
+            sql_t = "select cid from code_text where owner glob ? and fid" + file_ids
             cur.execute(sql_t, [owner])
             result = cur.fetchall()
         # This is for a case selection. Particularly if a portion (or all) of text file(s) are assigned to a case. 
         if file_ids != "" and self.case_id > 0:
             sql = "select code_text.cid from code_text "
-            sql += "join case_text on case_text.fid=code_text.fid "
-            sql += "where code_text.owner like ? and case_text.caseid=? and case_text.fid " + file_ids + " "
-            sql += "and code_text.pos0 >= case_text.pos0 and code_text.pos1 <= case_text.pos1 "
-            cur.execute(sql, [owner, self.case_id])
+            sql += "where code_text.owner glob ?" + self._inside_case_text_sql()
+            cur.execute(sql, [owner])
             result = cur.fetchall()   
         
         for row in result:
             coded_data.append(row)
-        sql_i = "select cid from code_image where owner like ?"
+        sql_i = "select cid from code_image where owner glob ?"
         if file_ids != "":
-            sql_i = "select cid from code_image where owner like ? and id" + file_ids
+            sql_i = "select cid from code_image where owner glob ? and id" + file_ids
         cur.execute(sql_i, [owner])
         result = cur.fetchall()
         for row in result:
             coded_data.append(row)
-        sql_av = "select cid from code_av where owner like ?"
+        sql_av = "select cid from code_av where owner glob ?"
         if file_ids != "":
-            sql_av = "select cid from code_av where owner like ? and id" + file_ids
+            sql_av = "select cid from code_av where owner glob ? and id" + file_ids
         cur.execute(sql_av, [owner])
         result = cur.fetchall()
         for row in result:
@@ -2441,20 +2880,18 @@ function downloadCsv() {{
         coded_data = []
         cur = self.app.conn.cursor()
         if file_ids == "":
-            sql = "select cid, pos1-pos0 from code_text where owner like ?"
+            sql = "select cid, pos1-pos0 from code_text where owner glob ?"
             cur.execute(sql, [owner])
             result = cur.fetchall()
         if file_ids != "":
-            sql = "select cid, pos1-pos0 from code_text where owner like ? and fid" + file_ids
+            sql = "select cid, pos1-pos0 from code_text where owner glob ? and fid" + file_ids
             cur.execute(sql, [owner])
             result = cur.fetchall()
         # This is for a case selection. Particularly if a portion (or all) of text file(s) are assigned to a case. 
         if file_ids != "" and self.case_id > 0:
             sql = "select code_text.cid, ifnull(code_text.pos1 - code_text.pos0, 0) from code_text "
-            sql += "join case_text on case_text.fid=code_text.fid "
-            sql += "where code_text.owner like ? and case_text.caseid=? and case_text.fid " + file_ids + " "
-            sql += "and code_text.pos0 >= case_text.pos0 and code_text.pos1 <= case_text.pos1 "
-            cur.execute(sql, [owner, self.case_id])
+            sql += "where code_text.owner glob ?" + self._inside_case_text_sql()
+            cur.execute(sql, [owner])
             result = cur.fetchall()  
 
         for row in result:
@@ -2526,9 +2963,9 @@ function downloadCsv() {{
         case_file_name, file_ids = self.get_file_ids()
         coded_data = []
         cur = self.app.conn.cursor()
-        sql = "select cid, cast(width as int) * cast(height as int) from code_image where owner like ?"
+        sql = "select cid, cast(width as int) * cast(height as int) from code_image where owner glob ?"
         if file_ids != "":
-            sql = "select cid, cast(width as int) * cast(height as int) from code_image where owner like ? and id" + file_ids
+            sql = "select cid, cast(width as int) * cast(height as int) from code_image where owner glob ? and id" + file_ids
         cur.execute(sql, [owner])
         result = cur.fetchall()
         for row in result:
@@ -2600,9 +3037,9 @@ function downloadCsv() {{
         case_file_name, file_ids = self.get_file_ids()
         coded_data = []
         cur = self.app.conn.cursor()
-        sql = "select cid, pos1-pos0 from code_av where owner like ?"
+        sql = "select cid, pos1-pos0 from code_av where owner glob ?"
         if file_ids != "":
-            sql = "select cid, pos1-pos0 from code_av where owner like ? and id" + file_ids
+            sql = "select cid, pos1-pos0 from code_av where owner glob ? and id" + file_ids
         cur.execute(sql, [owner])
         result = cur.fetchall()
         for row in result:
@@ -2770,7 +3207,7 @@ function downloadCsv() {{
         allowed_cids = {c['cid'] for c in self.codes}
         sql = ("select a.cid, b.cid, count(*) from code_text a join code_text b "
                "on a.fid = b.fid and a.cid < b.cid and a.pos0 < b.pos1 and b.pos0 < a.pos1 "
-               "where a.owner like ? and b.owner like ?")
+               "where a.owner glob ? and b.owner glob ?")
         if file_ids != "":
             sql += " and a.fid" + file_ids
         sql += self._inside_case_text_sql("a") + self._inside_case_text_sql("b")
@@ -2817,20 +3254,22 @@ function downloadCsv() {{
                 sql = ("select code_text.cid, cases.name, count(distinct code_text.ctid) from code_text "
                        "join case_text on case_text.fid = code_text.fid and code_text.pos0 >= case_text.pos0 "
                        "and code_text.pos1 <= case_text.pos1 "
-                       "join cases on cases.caseid = case_text.caseid where code_text.owner like ?")
+                       "join cases on cases.caseid = case_text.caseid where code_text.owner glob ?")
             elif grouper == "case":
                 sql = (f"select {table}.cid, cases.name, count(distinct {table}.{key}) from {table} "
                        f"join (select distinct caseid, fid from case_text) case_text "
                        f"on case_text.fid = {table}.{fid_col} "
-                       f"join cases on cases.caseid = case_text.caseid where {table}.owner like ?")
+                       f"join cases on cases.caseid = case_text.caseid where {table}.owner glob ?")
             else:
                 sql = (f"select {table}.cid, source.name, count(*) from {table} "
                        f"join source on source.id = {table}.{fid_col} "
-                       f"where {table}.owner like ?")
+                       f"where {table}.owner glob ?")
             if file_ids != "":
                 sql += f" and {table}.{fid_col}" + file_ids
             if table == "code_text":
                 sql += self._inside_case_text_sql()
+            if grouper == "case":
+                sql += self._only_selected_case_sql()
             sql += f" group by {table}.cid, 2"
             cur.execute(sql, [owner])
             for cid, group_name, count in cur.fetchall():
@@ -2994,7 +3433,7 @@ function downloadCsv() {{
         if not allowed_cids:
             return None
         cur = self.app.conn.cursor()
-        sql = "select fid, cid, pos0, pos1 from code_text where owner like ?"
+        sql = "select fid, cid, pos0, pos1 from code_text where owner glob ?"
         if file_ids != "":
             sql += " and fid" + file_ids
         sql += self._inside_case_text_sql() + " order by fid, pos0"
@@ -3059,27 +3498,28 @@ function downloadCsv() {{
         owner, subtitle = self.owner_and_subtitle_helper()
         case_file_name, file_ids = self.get_file_ids()
         codes_by_cid = {c['cid']: c for c in self.codes}
-        events = []  # (date, code name, event, document, coder)
+        events = []  # (date, code name, event, document, coder, key of the coded segment)
         if data_key in ("events", "creations"):
             for c in self.codes:
                 if c.get('date'):
-                    events.append((c['date'], c['name'], _('Creation'), '', c.get('owner', '')))
+                    events.append((c['date'], c['name'], _('Creation'), '', c.get('owner', ''), ''))
         if data_key in ("events", "applications"):
             cur = self.app.conn.cursor()
             cur.execute("select id, name from source")
             file_names = dict(cur.fetchall())
-            for table, fid_col in (("code_text", "fid"), ("code_image", "id"), ("code_av", "id")):
-                sql = f"select cid, date, {fid_col}, owner from {table} where owner like ?"
+            for table, fid_col, id_col in (("code_text", "fid", "ctid"), ("code_image", "id", "imid"),
+                                           ("code_av", "id", "avid")):
+                sql = f"select cid, date, {fid_col}, owner, {id_col} from {table} where owner glob ?"
                 if file_ids != "":
                     sql += f" and {fid_col}" + file_ids
                 if table == "code_text":
                     sql += self._inside_case_text_sql()
                 cur.execute(sql, [owner])
-                for cid, date_, fid, owner_ in cur.fetchall():
+                for cid, date_, fid, owner_, segment_id in cur.fetchall():
                     if cid in codes_by_cid and date_:
                         events.append((date_, codes_by_cid[cid]['name'], _('Application'),
-                                       file_names.get(fid, ''), owner_))
-        df = pd.DataFrame(events, columns=['Date', 'Code', 'Event', 'Document', 'Coder'])
+                                       file_names.get(fid, ''), owner_, f"{id_col}:{segment_id}"))
+        df = pd.DataFrame(events, columns=['Date', 'Code', 'Event', 'Document', 'Coder', 'Segment'])
         # Creation dates can be date-only while application dates carry a time part.
         # format='mixed' (pandas >= 2.0) parses per element; older pandas already does.
         try:
@@ -3090,7 +3530,7 @@ function downloadCsv() {{
         if df.empty:
             return None
         # Dataset kept for the browser export, "download the database" as CSV
-        export_df = df.sort_values('Date')
+        export_df = df.sort_values('Date').drop(columns='Segment')
         self.current_data_csv = export_df.to_csv(index=False)
         creations = int((df['Event'] == _('Creation')).sum())
         applications = int((df['Event'] == _('Application')).sum())
@@ -3109,7 +3549,7 @@ function downloadCsv() {{
                 x=sub['Date'], y=sub['Code'], mode='markers', name=event_name,
                 marker=dict(symbol=symbol, size=size, color=marker_colours,
                             line=dict(width=1, color='#444444')),
-                customdata=list(zip(sub['Document'], sub['Coder'])),
+                customdata=list(zip(sub['Document'], sub['Coder'], sub['Segment'])),
                 hovertemplate=('%{y}<br>%{x}<br>' + _('Document: ') + '%{customdata[0]}<br>'
                                + _('Coder: ') + '%{customdata[1]}<extra>' + event_name + '</extra>')))
         fig.update_layout(title=title, xaxis_title=_('Date'), yaxis_title=_('Code'),
@@ -3172,51 +3612,52 @@ function downloadCsv() {{
 
     def heatmap_counter_by_file_and_code(self, owner, fid, cid, caseid=None):
         """ Get count of codings for this code and this file.
-         Use spinbox_count_max to limit maximum counts for codes.
-         This is to allow a wider spread of head map colours when there are extreme count differences.
          With caseid, text codings are limited to the text portion assigned to the case.
          """
 
-        try:
-            max_count = int(self.ui.lineEdit_count_limiter.text())
-        except ValueError:
-            max_count = 0  # No limit
         count = 0
         cur = self.app.conn.cursor()
-        sql_t = "select count(cid) from code_text where owner like ? and cid=? and fid=?"
+        sql_t = "select count(cid) from code_text where owner glob ? and cid=? and fid=?"
         params_t = [owner, cid, fid]
         if caseid is not None:
             sql_t = "select count(distinct code_text.ctid) from code_text join case_text on " \
                     "case_text.fid=code_text.fid and code_text.pos0 >= case_text.pos0 and " \
-                    "code_text.pos1 <= case_text.pos1 where code_text.owner like ? and code_text.cid=? " \
+                    "code_text.pos1 <= case_text.pos1 where code_text.owner glob ? and code_text.cid=? " \
                     "and code_text.fid=? and case_text.caseid=?"
             params_t.append(caseid)
         cur.execute(sql_t, params_t)
         result_t = cur.fetchone()
         if result_t is not None:
             count += result_t[0]
-        sql_i = "select count(cid) from code_image where owner like ? and cid=? and id=?"
+        sql_i = "select count(cid) from code_image where owner glob ? and cid=? and id=?"
         cur.execute(sql_i, [owner, cid, fid])
         result_i = cur.fetchone()
         if result_i is not None:
             count += result_i[0]
-        sql_av = "select count(cid) from code_av where owner like ? and cid=? and id=?"
+        sql_av = "select count(cid) from code_av where owner glob ? and cid=? and id=?"
         cur.execute(sql_av, [owner, cid, fid])
         result_av = cur.fetchone()
         if result_av is not None:
             count += result_av[0]
-        if 0 < max_count < count:
-            count = max_count
         return count
+
+    def _limited_cell_count(self, count):
+        """ Count of a heatmap cell, up to the count limiter.
+        This is to allow a wider spread of heat map colours when there are extreme count differences. """
+
+        try:
+            max_count = int(self.ui.lineEdit_count_limiter.text())
+        except ValueError:
+            max_count = 0  # No limit
+        return min(count, max_count) if max_count > 0 else count
 
     def make_heatmap(self, heatmap_type):
         """ Make a heat map based on cases or files.
         Use code count as the basic unit of measurement.
-        Filters: Coder, selected category, selected parent code.
+        Filters: Coder, selected category, selected parent code, selected attributes.
         Exclude from filters: Count; selected file; selected case
         Args:
             heatmap_type : String "File", "Case" or "Cooccurrence"
-        TODO include in filters: Selected Attributes for Cases - uses attribute_file_ids and attributes_msg
         """
 
         codes = deepcopy(self.codes)
@@ -3260,7 +3701,8 @@ function downloadCsv() {{
             for code_ in codes:
                 code_counts = []
                 for file_ in files:
-                    code_counts.append(self.heatmap_counter_by_file_and_code(owner, file_[0], code_['cid']))
+                    count = self.heatmap_counter_by_file_and_code(owner, file_[0], code_['cid'])
+                    code_counts.append(self._limited_cell_count(count))
                 data.append(code_counts)
         if heatmap_type == "Case":
             if not self.attribute_case_ids_and_names:  # self.attribute_file_ids:
@@ -3282,7 +3724,7 @@ function downloadCsv() {{
                         case_counts = 0
                         for fid in fids:
                             case_counts += self.heatmap_counter_by_file_and_code(owner, fid[0], code_['cid'], c[0])
-                        code_counts.append(case_counts)
+                        code_counts.append(self._limited_cell_count(case_counts))
                     data.append(code_counts)
             else:
                 attr_msg, file_ids_txt = self.get_file_ids()
@@ -3293,12 +3735,12 @@ function downloadCsv() {{
                 for code_ in codes:
                     code_counts = []
                     for c in self.attribute_case_ids_and_names:
-                        cur.execute("SELECT distinct fid FROM case_text where caseid=?", [c[0]])
+                        cur.execute("SELECT distinct fid FROM case_text where caseid=? and fid" + file_ids_txt, [c[0]])
                         fids = cur.fetchall()
                         case_counts = 0
                         for fid in fids:
                             case_counts += self.heatmap_counter_by_file_and_code(owner, fid[0], code_['cid'], c[0])
-                        code_counts.append(case_counts)
+                        code_counts.append(self._limited_cell_count(case_counts))
                     data.append(code_counts)
         if heatmap_type == "Cooccurrence":
             # Symmetric codes x codes matrix of overlapping coded text segments
@@ -3310,20 +3752,15 @@ function downloadCsv() {{
                 attr_msg, file_ids = self.get_file_ids()
             sql = ("select a.cid, b.cid, count(*) from code_text a join code_text b "
                    "on a.fid = b.fid and a.cid < b.cid and a.pos0 < b.pos1 and b.pos0 < a.pos1 "
-                   "where a.owner like ? and b.owner like ?")
+                   "where a.owner glob ? and b.owner glob ?")
             if file_ids != "":
                 sql += " and a.fid" + file_ids
             sql += " group by a.cid, b.cid"
             cur.execute(sql, [owner, owner])
-            try:
-                max_count = int(self.ui.lineEdit_count_limiter.text())
-            except ValueError:
-                max_count = 0  # No limit
             for cid_a, cid_b, count in cur.fetchall():
                 if cid_a not in index_by_cid or cid_b not in index_by_cid:
                     continue
-                if max_count > 0:
-                    count = min(count, max_count)
+                count = self._limited_cell_count(count)
                 data[index_by_cid[cid_a]][index_by_cid[cid_b]] = count
                 data[index_by_cid[cid_b]][index_by_cid[cid_a]] = count
         if not data or not x_labels or not any(any(row) for row in data):

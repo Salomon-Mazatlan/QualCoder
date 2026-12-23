@@ -40,20 +40,87 @@ PLOTLY_COLOURS = ("#636efa", "#EF553B", "#00cc96", "#ab63fa", "#FFA15A", "#19d3f
                   "#FF97FF", "#FECB52")
 NEUTRAL = "#BFBFBF"
 OUTLINE = "#5a5a5a"
+CLICK_MARGIN = 4  # Pixels around a bar that still count as the bar, so thin ones can be clicked
 MAX_LABEL = 38
+DEFAULT_FONT_SIZE = 8  # Points of the labels, the other texts keep their proportion to them
 MAX_LEGEND = 28
 MARKERS = {"diamond": "D", "circle": "o", "square": "s", "cross": "P", "x": "X", "triangle-up": "^"}
 
 
-def matplotlib_figure(plotly_figure, width=9.0, height=6.0):
+class ChartFigure(Figure):
+    """Drawing of a chart that knows the names each of its marks stands for."""
+
+    def __init__(self, *args, font_size=DEFAULT_FONT_SIZE, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.font_scale = font_size / DEFAULT_FONT_SIZE
+        self.chart_axes = None
+        self.marks = []  # (x0, x1, y0, y1, path or None for a rectangle, names) in data coordinates
+        self.cells = {}  # (row, column) to names, only cells with a value
+        self.spokes = []  # Names around a radar chart
+        self.points = []  # (collection, names of each point)
+
+    def text_size(self, points):
+        """Size of a text for the font chosen, from its size with the default one."""
+
+        return points * self.font_scale
+
+    def text_limit(self, characters):
+        """Longest label allowed, shorter when the font is larger than the default."""
+
+        return max(8, int(characters / max(self.font_scale, 1.0)))
+
+    def add_mark(self, x0, x1, y0, y1, names, path=None):
+        self.marks.append((x0, x1, y0, y1, path, names))
+
+    def add_shape(self, path, names):
+        """A mark with the outline of a path in data coordinates."""
+
+        box = path.get_extents()
+        self.add_mark(box.x0, box.x1, box.y0, box.y1, names, path)
+
+    def names_at(self, event):
+        """Names of the mark under a mouse event of the canvas.
+
+        Returns:
+            None outside the marks, otherwise
+            (category, series) for a bar, (row, column) for a cell, (source, target) for a sankey link;
+            the second name is empty when there is only one, and a sankey node leaves its other side empty;
+            for points, a tuple with (category, series, key) of each point under the pointer
+        """
+
+        if self.chart_axes is None or event.inaxes is not self.chart_axes:
+            return None
+        if self.cells:
+            return self.cells.get((round(event.ydata), round(event.xdata)))
+        if self.spokes:
+            return self.spokes[round(event.xdata / (2 * math.pi) * len(self.spokes)) % len(self.spokes)]
+        if self.points:
+            return tuple(names[index] for collection, names in self.points
+                         for index in collection.contains(event)[1].get("ind", ())) or None
+        return self._mark_names_at(event.xdata, event.ydata)
+
+    def _mark_names_at(self, x, y):
+        for x0, x1, y0, y1, path, names in reversed(self.marks):  # The last ones are drawn on top
+            if x0 <= x <= x1 and y0 <= y <= y1 and (path is None or path.contains_point((x, y))):
+                return names
+        corners = self.chart_axes.transData.inverted().transform([(0, 0), (CLICK_MARGIN, CLICK_MARGIN)])
+        margin_x, margin_y = (float(abs(size)) for size in corners[1] - corners[0])
+        for x0, x1, y0, y1, path, names in self.marks:
+            if path is None and x0 - margin_x <= x <= x1 + margin_x and y0 - margin_y <= y <= y1 + margin_y:
+                return names
+        return None
+
+
+def matplotlib_figure(plotly_figure, width=9.0, height=6.0, font_size=DEFAULT_FONT_SIZE):
     """Draw a plotly figure of the Charts report as a matplotlib Figure.
 
     Args:
         plotly_figure: plotly.graph_objects.Figure with traces of one type
         width, height: size in inches
+        font_size: points of the labels
 
     Returns:
-        matplotlib.figure.Figure
+        ChartFigure
 
     Raises:
         ValueError: the trace type has no static drawing
@@ -68,28 +135,42 @@ def matplotlib_figure(plotly_figure, width=9.0, height=6.0):
     drawer = drawers.get(traces[0].type)
     if drawer is None:
         raise ValueError(f"No static drawing for {traces[0].type}")
-    figure = Figure(figsize=(width, height), dpi=100, layout="constrained")
+    figure = ChartFigure(figsize=(width, height), dpi=100, layout="constrained", font_size=font_size)
     drawer(figure, plotly_figure, traces)
     title = _plain_text(plotly_figure.layout.title.text)
     if title:
-        figure.suptitle(title, x=0.01, ha="left", fontsize=10)
+        figure.suptitle(title, x=0.01, ha="left", fontsize=figure.text_size(10))
     return figure
 
 
-def image_figure(image_path, width=9.0, height=6.0):
-    """A picture, e.g. a word cloud, as a matplotlib Figure without axes."""
+def image_figure(image_path, width=9.0, height=6.0, word_boxes=()):
+    """A picture, e.g. a word cloud, as a ChartFigure without axes.
+
+    Args:
+        image_path: file of the picture
+        width, height: size in inches
+        word_boxes: (word, x0, y0, x1, y1) in pixels of the picture, the marks that can be clicked
+    """
 
     from matplotlib import image as mimage
-    figure = Figure(figsize=(width, height), dpi=100, layout="constrained")
+    figure = ChartFigure(figsize=(width, height), dpi=100, layout="constrained")
     ax = figure.add_subplot()
+    figure.chart_axes = ax
+    # A small word can sit inside the box of a large one, so small boxes go on top
+    for word, x0, y0, x1, y1 in sorted(word_boxes, key=lambda box: (box[1] - box[3]) * (box[4] - box[2])):
+        figure.add_mark(x0, x1, y0, y1, (word, ""))
     # The grey map only applies to a picture without colour channels
     ax.imshow(mimage.imread(image_path), cmap="gray", vmin=0, vmax=1)
     ax.set_axis_off()
     return figure
 
 
-def preferred_size(plotly_figure):
+def preferred_size(plotly_figure, font_size=DEFAULT_FONT_SIZE):
     """Smallest size in pixels that keeps the labels of a large chart readable.
+
+    Args:
+        plotly_figure: plotly.graph_objects.Figure
+        font_size: points of the labels
 
     Returns:
         (width, height), each 0 when the chart can take any size
@@ -98,22 +179,26 @@ def preferred_size(plotly_figure):
     traces = list(plotly_figure.data)
     if not traces:
         return 0, 0
+    scale = font_size / DEFAULT_FONT_SIZE
+
+    def needed(pixels, count, margin):
+        return int(pixels * scale * count + margin * max(scale, 1.0))
+
     trace = traces[0]
     if trace.type == "heatmap":
         rows, columns = np.shape(np.array(trace.z, dtype=float))
-        return 34 * columns + 320, 22 * rows + 220
+        return needed(34, columns, 320), needed(22, rows, 220)
     if trace.type == "scatter" and _is_sequence(trace.marker.size):
-        return 40 * len(set(_strings(trace.x))) + 320, 24 * len(set(_strings(trace.y))) + 220
+        return needed(40, len(set(_strings(trace.x))), 320), needed(24, len(set(_strings(trace.y))), 220)
     if trace.type == "scatter":
-        return 0, 18 * len({name for one in traces for name in _strings(one.y)}) + 160
+        return 0, needed(18, len({name for one in traces for name in _strings(one.y)}), 160)
     if trace.type == "bar":
         horizontal = trace.orientation == "h"
         categories = {name for one in traces for name in _strings(one.y if horizontal else one.x)}
-        needed = 18 * len(categories) + 160
-        return (0, needed) if horizontal else (needed + 160, 0)
+        return (0, needed(18, len(categories), 160)) if horizontal else (needed(18, len(categories), 320), 0)
     if trace.type == "sankey":
         tallest_column = max(len(set(trace.link.source)), len(set(trace.link.target)))
-        return 0, 14 * tallest_column + 160
+        return 0, needed(14, tallest_column, 160)
     return 0, 0
 
 
@@ -214,13 +299,14 @@ def _swatches(axis):
 def _label_categories(ax, which, categories, swatches, top=False):
     """Category names on an axis, with the colour square of each code when it has one."""
 
+    figure = ax.figure
     positions = range(len(categories))
-    labels = [_short(name) for name in categories]
+    labels = [_short(name, figure.text_limit(MAX_LABEL)) for name in categories]
     if which == "y":
-        ax.set_yticks(positions, labels, fontsize=8)
+        ax.set_yticks(positions, labels, fontsize=figure.text_size(8))
     else:
         rotation = 45 if max((len(label) for label in labels), default=0) > 4 else 0
-        ax.set_xticks(positions, labels, fontsize=8, rotation=rotation,
+        ax.set_xticks(positions, labels, fontsize=figure.text_size(8), rotation=rotation,
                       ha=("left" if top else "right") if rotation else "center", rotation_mode="anchor")
     if not swatches:
         return
@@ -235,20 +321,23 @@ def _label_categories(ax, which, categories, swatches, top=False):
 
 
 def _legend(ax, title="", outside=True):
+    figure = ax.figure
     handles, labels = ax.get_legend_handles_labels()
     if not handles:
         return
     if len(handles) > MAX_LEGEND:
         handles, labels = handles[:MAX_LEGEND], labels[:MAX_LEGEND - 1] + ["…"]
-    labels = [_short(label, 30) for label in labels]
+    labels = [_short(label, figure.text_limit(30)) for label in labels]
     place = dict(loc="upper left", bbox_to_anchor=(1.01, 1.0)) if outside else dict(loc="best")
-    ax.legend(handles, labels, title=_plain_text(title) or None, fontsize=8, title_fontsize=8, frameon=False, **place)
+    ax.legend(handles, labels, title=_plain_text(title) or None, fontsize=figure.text_size(8),
+              title_fontsize=figure.text_size(8), frameon=False, **place)
 
 
 # --- cartesian charts ---
 
 def _draw_bars(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     layout = plotly_figure.layout
     horizontal = traces[0].orientation == "h"
     category_axis, value_axis = (layout.yaxis, layout.xaxis) if horizontal else (layout.xaxis, layout.yaxis)
@@ -276,16 +365,19 @@ def _draw_bars(figure, plotly_figure, traces):
         draw = ax.barh if horizontal else ax.bar
         extent = {"height": thickness, "left": starts} if horizontal else {"width": thickness, "bottom": starts}
         draw(places, values, color=colours, edgecolor=edge, linewidth=edge_width, label=trace.name or None, **extent)
+        for name, place, start, value in zip(names, places, starts, values):
+            along, across = (start, start + value), (place - thickness / 2, place + thickness / 2)
+            figure.add_mark(*(along + across if horizontal else across + along), (name, trace.name or ""))
     _label_categories(ax, "y" if horizontal else "x", categories, _swatches(category_axis))
     if horizontal:
-        ax.set_xlabel(_axis_title(value_axis), fontsize=9)
-        ax.set_ylabel(_axis_title(category_axis), fontsize=9)
+        ax.set_xlabel(_axis_title(value_axis), fontsize=figure.text_size(9))
+        ax.set_ylabel(_axis_title(category_axis), fontsize=figure.text_size(9))
         ax.set_ylim(-0.6, len(categories) - 0.4)
     else:
-        ax.set_ylabel(_axis_title(value_axis), fontsize=9)
-        ax.set_xlabel(_axis_title(category_axis), fontsize=9)
+        ax.set_ylabel(_axis_title(value_axis), fontsize=figure.text_size(9))
+        ax.set_xlabel(_axis_title(category_axis), fontsize=figure.text_size(9))
         ax.set_xlim(-0.6, len(categories) - 0.4)
-    ax.tick_params(labelsize=8)
+    ax.tick_params(labelsize=figure.text_size(8))
     ax.spines[["top", "right"]].set_visible(False)
     if len(traces) > 1 and layout.showlegend is not False:
         _legend(ax, layout.legend.title.text if layout.legend.title is not None else "")
@@ -293,12 +385,20 @@ def _draw_bars(figure, plotly_figure, traces):
 
 def _draw_histogram(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     values = [float(value) for value in traces[0].x if value is not None and not pd.isna(value)]
     colour = _trace_colours(traces[0], 1, _colourway(plotly_figure)[0])[0]
-    ax.hist(values, bins=min(30, max(5, int(math.sqrt(len(values))) + 1)), color=colour, edgecolor="white")
-    ax.set_xlabel(_axis_title(plotly_figure.layout.xaxis), fontsize=9)
-    ax.set_ylabel(_axis_title(plotly_figure.layout.yaxis) or "count", fontsize=9)
-    ax.tick_params(labelsize=8)
+    counts, edges, _bars = ax.hist(values, bins=min(30, max(5, int(math.sqrt(len(values))) + 1)), color=colour,
+                                   edgecolor="white")
+    edges = [float(edge) for edge in edges]
+    for index, (count, low, high) in enumerate(zip(counts, edges, edges[1:])):
+        if count:
+            # Only the last bin includes its upper edge
+            names = (f"{low:g} - {high:g}", (low, high, index == len(counts) - 1))
+            figure.add_mark(low, high, 0.0, float(count), names)
+    ax.set_xlabel(_axis_title(plotly_figure.layout.xaxis), fontsize=figure.text_size(9))
+    ax.set_ylabel(_axis_title(plotly_figure.layout.yaxis) or "count", fontsize=figure.text_size(9))
+    ax.tick_params(labelsize=figure.text_size(8))
     ax.spines[["top", "right"]].set_visible(False)
 
 
@@ -318,20 +418,22 @@ def _colour_map(plotly_figure, trace):
 
 def _draw_heatmap(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     trace = traces[0]
     layout = plotly_figure.layout
     values = np.array(trace.z, dtype=float)
     columns = _strings(trace.x) or [str(index) for index in range(values.shape[1])]
     rows = _strings(trace.y) or [str(index) for index in range(values.shape[0])]
     image = ax.imshow(values, aspect="auto", cmap=_colour_map(plotly_figure, trace))
+    figure.cells = {(row, column): (rows[row], columns[column]) for row, column in np.argwhere(values > 0).tolist()}
     top = layout.xaxis.side == "top"
     if top:
         ax.xaxis.tick_top()
         ax.xaxis.set_label_position("top")
     _label_categories(ax, "x", columns, _swatches(layout.xaxis), top=top)
     _label_categories(ax, "y", rows, _swatches(layout.yaxis))
-    ax.set_xlabel(_axis_title(layout.xaxis), fontsize=9)
-    ax.set_ylabel(_axis_title(layout.yaxis), fontsize=9)
+    ax.set_xlabel(_axis_title(layout.xaxis), fontsize=figure.text_size(9))
+    ax.set_ylabel(_axis_title(layout.yaxis), fontsize=figure.text_size(9))
     if values.size <= 900:
         # No hover in a static picture, so each cell shows its value
         limit = np.nanmax(values) if values.size else 0
@@ -340,15 +442,15 @@ def _draw_heatmap(figure, plotly_figure, traces):
                 value = values[row, column]
                 if value:
                     shade = image.cmap(image.norm(value))
-                    ax.text(column, row, f"{value:g}", ha="center", va="center", fontsize=7,
+                    ax.text(column, row, f"{value:g}", ha="center", va="center", fontsize=figure.text_size(7),
                             color=_contrast(shade) if limit else "#000000")
     scale_title = ""
     if layout.coloraxis is not None and layout.coloraxis.colorbar is not None \
             and layout.coloraxis.colorbar.title is not None:
         scale_title = _plain_text(layout.coloraxis.colorbar.title.text)
     bar = figure.colorbar(image, ax=ax, shrink=0.8)
-    bar.set_label(scale_title, fontsize=8)
-    bar.ax.tick_params(labelsize=7)
+    bar.set_label(scale_title, fontsize=figure.text_size(8))
+    bar.ax.tick_params(labelsize=figure.text_size(7))
 
 
 def _axis_categories(axis, found):
@@ -367,6 +469,7 @@ def _draw_scatter(figure, plotly_figure, traces):
 
 def _draw_bubble_matrix(figure, plotly_figure, trace):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     layout = plotly_figure.layout
     columns = _axis_categories(layout.xaxis, _strings(trace.x))
     rows = _axis_categories(layout.yaxis, _strings(trace.y))
@@ -382,12 +485,14 @@ def _draw_bubble_matrix(figure, plotly_figure, trace):
     edge, edge_width = _outline(trace)
     xs = [column_of[name] for name in _strings(trace.x)]
     ys = [row_of[name] for name in _strings(trace.y)]
+    figure.cells = {(y, x): (rows[y], columns[x]) for x, y in zip(xs, ys)}
     colours = _trace_colours(trace, len(sizes), NEUTRAL)
     ax.scatter(xs, ys, s=areas, c=colours, edgecolors=edge, linewidths=edge_width, zorder=3)
     if trace.text is not None and len(sizes) <= 400:
         for x, y, text, area in zip(xs, ys, _strings(trace.text), areas):
-            if area >= 200:
-                ax.text(x, y, text, ha="center", va="center", fontsize=7, color="#111111", zorder=4)
+            if area >= 200 * figure.font_scale ** 2:
+                ax.text(x, y, text, ha="center", va="center", fontsize=figure.text_size(7),
+                        color="#111111", zorder=4)
     top = layout.xaxis.side == "top"
     if top:
         ax.xaxis.tick_top()
@@ -396,8 +501,8 @@ def _draw_bubble_matrix(figure, plotly_figure, trace):
     _label_categories(ax, "y", rows, _swatches(layout.yaxis))
     ax.set_xlim(-0.6, len(columns) - 0.4)
     ax.set_ylim(-0.6, len(rows) - 0.4)
-    ax.set_xlabel(_axis_title(layout.xaxis), fontsize=9)
-    ax.set_ylabel(_axis_title(layout.yaxis), fontsize=9)
+    ax.set_xlabel(_axis_title(layout.xaxis), fontsize=figure.text_size(9))
+    ax.set_ylabel(_axis_title(layout.yaxis), fontsize=figure.text_size(9))
     ax.grid(color="#e6e6e6", linewidth=0.8, zorder=0)
     ax.set_axisbelow(True)
     for side in ax.spines.values():
@@ -418,15 +523,19 @@ def _dates(values):
 
 
 def _draw_points(figure, plotly_figure, traces):
-    """Markers over a date or number axis with categories on the other, e.g. the coding history."""
+    """Markers over a date or number axis with categories on the other, e.g. the coding history.
+    The last item of the custom data of a point is its key."""
 
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     layout = plotly_figure.layout
     rows = _axis_categories(layout.yaxis, [name for trace in traces for name in _strings(trace.y)])
     row_of = {name: index for index, name in enumerate(rows)}
     for trace in traces:
         ys = [row_of[name] for name in _strings(trace.y)]
         colours = _trace_colours(trace, len(ys), NEUTRAL)
+        keys = [""] * len(ys) if trace.customdata is None else [str(one[-1]) for one in trace.customdata]
+        names = [(name, trace.name or "", key) for name, key in zip(_strings(trace.y), keys)]
         dates = _dates(trace.x)
         if dates is None:
             xs = _numbers(trace.x)
@@ -436,16 +545,18 @@ def _draw_points(figure, plotly_figure, traces):
             xs = [date for date, kept in zip(dates.dt.to_pydatetime(), keep) if kept]
             ys = [y for y, kept in zip(ys, keep) if kept]
             colours = [colour for colour, kept in zip(colours, keep) if kept]
+            names = [name for name, kept in zip(names, keep) if kept]
         size = float(trace.marker.size or 8)
         edge, edge_width = _outline(trace)
-        ax.scatter(xs, ys, s=(size * 0.8) ** 2, c=colours,
-                   marker=MARKERS.get(str(trace.marker.symbol), "o"), edgecolors=edge, linewidths=edge_width,
-                   label=trace.name or None, zorder=3)
+        collection = ax.scatter(xs, ys, s=(size * 0.8) ** 2, c=colours,
+                                marker=MARKERS.get(str(trace.marker.symbol), "o"), edgecolors=edge,
+                                linewidths=edge_width, label=trace.name or None, zorder=3)
+        figure.points.append((collection, names))
     _label_categories(ax, "y", rows, _swatches(layout.yaxis))
     ax.set_ylim(-0.6, len(rows) - 0.4)
-    ax.set_xlabel(_axis_title(layout.xaxis), fontsize=9)
-    ax.set_ylabel(_axis_title(layout.yaxis), fontsize=9)
-    ax.tick_params(axis="x", labelsize=8, rotation=30)
+    ax.set_xlabel(_axis_title(layout.xaxis), fontsize=figure.text_size(9))
+    ax.set_ylabel(_axis_title(layout.yaxis), fontsize=figure.text_size(9))
+    ax.tick_params(axis="x", labelsize=figure.text_size(8), rotation=30)
     ax.grid(axis="y", color="#e6e6e6", linewidth=0.8, zorder=0)
     ax.set_axisbelow(True)
     ax.spines[["top", "right"]].set_visible(False)
@@ -460,6 +571,7 @@ def _draw_points(figure, plotly_figure, traces):
 
 def _draw_pie(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     trace = traces[0]
     names = _strings(trace.labels)
     values = _numbers(trace.values)
@@ -474,24 +586,31 @@ def _draw_pie(figure, plotly_figure, traces):
         [one[0] for one in slices], colors=[one[2] for one in slices], startangle=90, counterclock=False,
         autopct=lambda share: f"{share:.1f}%" if share >= 3 else "", pctdistance=0.72,
         wedgeprops={"edgecolor": edge if edge != "none" else "white", "linewidth": edge_width or 0.7},
-        textprops={"fontsize": 8})
+        textprops={"fontsize": figure.text_size(8)})
+    for wedge, one in zip(wedges, slices):
+        if one[0] > 0:
+            figure.add_shape(wedge.get_path(), (one[1], ""))
     for wedge, percent in zip(wedges, percents):
         percent.set_color(_contrast(wedge.get_facecolor()))
     shown = slices[:MAX_LEGEND]
-    labels = [f"{_short(name, 30)} ({value:g}, {100 * value / total:.1f}%)" for value, name, _colour_ in shown]
+    labels = [f"{_short(name, figure.text_limit(30))} ({value:g}, {100 * value / total:.1f}%)"
+              for value, name, _colour_ in shown]
     if len(slices) > MAX_LEGEND:
         labels[-1] = "…"
-    ax.legend(wedges[:len(shown)], labels, loc="center left", bbox_to_anchor=(1.0, 0.5), fontsize=8, frameon=False)
+    ax.legend(wedges[:len(shown)], labels, loc="center left", bbox_to_anchor=(1.0, 0.5),
+              fontsize=figure.text_size(8), frameon=False)
     ax.set_aspect("equal")
 
 
 def _draw_radar(figure, plotly_figure, traces):
     ax = figure.add_subplot(projection="polar")
+    figure.chart_axes = ax
     trace = traces[0]
     names = _strings(trace.theta)
     values = _numbers(trace.r)
     if len(names) > 1 and names[0] == names[-1]:
         names, values = names[:-1], values[:-1]
+    figure.spokes = [(name, "") for name in names]
     angles = [2 * math.pi * index / max(len(names), 1) for index in range(len(names))]
     line_colour = _colour(trace.line.color if trace.line is not None else None, "#7f8fa6")
     ax.set_theta_offset(math.pi / 2)
@@ -500,8 +619,12 @@ def _draw_radar(figure, plotly_figure, traces):
     ax.fill(angles + angles[:1], values + values[:1], color=line_colour, alpha=0.25)
     ax.scatter(angles, values, s=46, c=_trace_colours(trace, len(names), NEUTRAL), edgecolors=OUTLINE,
                linewidths=0.7, zorder=3)
-    ax.set_xticks(angles, [_short(name, 24) for name in names], fontsize=8)
-    ax.tick_params(axis="y", labelsize=7)
+    ax.set_xticks(angles, [_short(name, figure.text_limit(24)) for name in names], fontsize=figure.text_size(8))
+    for label, angle in zip(ax.get_xticklabels(), angles):
+        # Names at the sides start or end at the circle, so they do not cross it
+        side = math.sin(angle)
+        label.set_horizontalalignment("center" if abs(side) < 0.1 else "left" if side > 0 else "right")
+    ax.tick_params(axis="y", labelsize=figure.text_size(7))
     ax.set_ylim(0, max(values, default=1) * 1.08 or 1)
 
 
@@ -550,6 +673,7 @@ def _depth(nodes):
 
 def _draw_sunburst(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     roots = _hierarchy(traces[0])
     levels = _depth(roots)
     hole = 0.12
@@ -563,16 +687,17 @@ def _draw_sunburst(figure, plotly_figure, traces):
                 continue
             inner = hole + ring * level
             # Clockwise from twelve o'clock
-            ax.add_patch(Wedge((0, 0), inner + ring, 90 - angle - share, 90 - angle, width=ring,
-                               facecolor=node["colour"], edgecolor="white", linewidth=0.8))
+            wedge = ax.add_patch(Wedge((0, 0), inner + ring, 90 - angle - share, 90 - angle, width=ring,
+                                       facecolor=node["colour"], edgecolor="white", linewidth=0.8))
+            figure.add_shape(wedge.get_path(), (node["label"], ""))
             middle = math.radians(90 - angle - share / 2)
             radius = inner + ring / 2
-            if math.radians(share) * radius > 0.07:
+            if math.radians(share) * radius > figure.text_size(0.07):
                 turn = math.degrees(middle)
                 turn = turn + 180 if math.cos(middle) < 0 else turn
-                ax.text(radius * math.cos(middle), radius * math.sin(middle), _short(node["label"], 16),
-                        ha="center", va="center", fontsize=7, color=node["text"], rotation=turn,
-                        rotation_mode="anchor")
+                ax.text(radius * math.cos(middle), radius * math.sin(middle),
+                        _short(node["label"], figure.text_limit(16)), ha="center", va="center",
+                        fontsize=figure.text_size(7), color=node["text"], rotation=turn, rotation_mode="anchor")
             draw(node["children"], angle, share, level + 1, node["value"])
             angle += share
 
@@ -585,6 +710,7 @@ def _draw_sunburst(figure, plotly_figure, traces):
 
 def _draw_icicle(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     roots = _hierarchy(traces[0])
     levels = max(_depth(roots), 1)
 
@@ -596,9 +722,11 @@ def _draw_icicle(figure, plotly_figure, traces):
                 continue
             ax.add_patch(Rectangle((level, y - share), 1, share, facecolor=node["colour"], edgecolor="white",
                                    linewidth=0.8))
-            if share > 0.028:
-                ax.text(level + 0.03, y - share / 2, _short(f"{node['label']} ({node['value']:g})", 30),
-                        ha="left", va="center", fontsize=7, color=node["text"], clip_on=True)
+            figure.add_mark(level, level + 1, y - share, y, (node["label"], ""))
+            if share > figure.text_size(0.028):
+                ax.text(level + 0.03, y - share / 2,
+                        _short(f"{node['label']} ({node['value']:g})", figure.text_limit(30)), ha="left", va="center",
+                        fontsize=figure.text_size(7), color=node["text"], clip_on=True)
             draw(node["children"], y, share, level + 1, node["value"])
             y -= share
 
@@ -651,10 +779,11 @@ def _squarify(values, x, y, width, height):
 
 def _draw_treemap(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     roots = _hierarchy(traces[0])
     plot_width, plot_height = figure.get_size_inches()
     plot_width, plot_height = plot_width * 100, plot_height * 100 * 0.9
-    header = 17.0
+    header = figure.text_size(17.0)
 
     def draw(nodes, x, y, width, height, whole):
         live = [node for node in nodes if node["value"] > 0]
@@ -668,10 +797,11 @@ def _draw_treemap(figure, plotly_figure, traces):
         for node, (left, bottom, box_width, box_height) in zip(live, boxes):
             ax.add_patch(Rectangle((left, bottom), box_width, box_height, facecolor=node["colour"],
                                    edgecolor="white", linewidth=1.0))
-            if box_width > 34 and box_height > 12:
+            figure.add_mark(left, left + box_width, bottom, bottom + box_height, (node["label"], ""))
+            if box_width > figure.text_size(34) and box_height > figure.text_size(12):
                 ax.text(left + 4, bottom + box_height - 4, _short(f"{node['label']} ({node['value']:g})",
-                                                                  max(int(box_width / 6), 4)),
-                        ha="left", va="top", fontsize=7, color=node["text"], clip_on=True)
+                                                                  max(int(box_width / figure.text_size(6)), 4)),
+                        ha="left", va="top", fontsize=figure.text_size(7), color=node["text"], clip_on=True)
             if node["children"] and box_height > header + 6:
                 draw(node["children"], left + 2, bottom + 2, box_width - 4, box_height - header - 2, node["value"])
 
@@ -700,6 +830,7 @@ def _sankey_layers(count, links):
 
 def _draw_sankey(figure, plotly_figure, traces):
     ax = figure.add_subplot()
+    figure.chart_axes = ax
     trace = traces[0]
     labels = _strings(trace.node.label)
     node_colours = list(trace.node.color) if _is_sequence(trace.node.color) else []
@@ -754,15 +885,19 @@ def _draw_sankey(figure, plotly_figure, traces):
                    (x0, y0 - band), (x0, y0)]
         codes = [DrawingPath.MOVETO] + [DrawingPath.CURVE4] * 3 + [DrawingPath.LINETO] + [DrawingPath.CURVE4] * 3 \
             + [DrawingPath.CLOSEPOLY]
-        ax.add_patch(PathPatch(DrawingPath(outline, codes), facecolor=colours[source], alpha=0.4, edgecolor="none"))
+        band_path = DrawingPath(outline, codes)
+        ax.add_patch(PathPatch(band_path, facecolor=colours[source], alpha=0.4, edgecolor="none"))
+        figure.add_shape(band_path, (labels[source], labels[target]))
     for index, y in top.items():
         x = left_of[layer[index]]
         ax.add_patch(Rectangle((x, y - size[index] * unit), node_width, size[index] * unit, facecolor=colours[index],
                                edgecolor=OUTLINE, linewidth=0.6))
+        figure.add_mark(x, x + node_width, y - size[index] * unit, y,
+                        (labels[index], "") if outflow[index] else ("", labels[index]))
         last = layer[index] == columns - 1 and columns > 1
         ax.text(x - 0.008 if last else x + node_width + 0.008, y - size[index] * unit / 2,
-                f"{_short(labels[index], 30)} ({size[index]:g})", ha="right" if last else "left", va="center",
-                fontsize=7)
+                f"{_short(labels[index], figure.text_limit(30))} ({size[index]:g})",
+                ha="right" if last else "left", va="center", fontsize=figure.text_size(7))
     ax.set_xlim(-0.01, 1.01)
     ax.set_ylim(-0.02, 1.02)
     ax.set_axis_off()

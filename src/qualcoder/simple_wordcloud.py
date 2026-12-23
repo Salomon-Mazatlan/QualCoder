@@ -24,6 +24,7 @@ import webbrowser
 from copy import deepcopy
 import logging
 from pathlib import Path
+from PIL import ImageFont
 from wordcloud import WordCloud
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,9 @@ class Wordcloud:
         mask: numpy 2D array with the cloud shape, 255 = no words
         frequencies: {word: count} used in place of the text
         color_map: {word: hex colour}
+        excluded_words: more stop words
+        hidden_words: words counted but not drawn, no other word takes their place among the max_words
+        random_state: seed of the arrangement, the same seed and words give the same cloud
     """
 
     def __init__(
@@ -105,7 +109,10 @@ class Wordcloud:
             open_in_browser=True,
             mask=None,
             frequencies=None,
-            color_map=None):
+            color_map=None,
+            excluded_words=(),
+            hidden_words=(),
+            random_state=None):
         self.app = app
         self.width = width
         self.height = height
@@ -136,10 +143,11 @@ class Wordcloud:
         except FileNotFoundError as err:
             print(err)
             pass
+        self.stopwords.extend(excluded_words)
 
         # ---- TEXT PREPROCESSING + NGRAMS ----
         # 1) Clean text (letters + apostrophes, lowercased)
-        cleaned = self._clean_text(fulltext)
+        cleaned = self.clean_text(fulltext)
 
         # 2) Tokenize
         tokens = cleaned.split()
@@ -172,7 +180,12 @@ class Wordcloud:
         if frequencies:
             freq = dict(frequencies)
 
-        if not freq:
+        if hidden_words:
+            most_frequent = sorted(freq.items(), key=lambda item: item[1], reverse=True)[:self.max_words]
+            freq = {word: count for word, count in most_frequent if word not in hidden_words}
+
+        no_words = not freq
+        if no_words:
             freq = {"NO WORDS": 1}
 
         # ---- COLOR HANDLING ----
@@ -193,7 +206,8 @@ class Wordcloud:
             font_path=self.font_path,
             color_func=color_func,
             colormap=colormap,  # used only if color_func is None
-            scale=3  # higher-quality PNG
+            scale=3,  # higher-quality PNG
+            random_state=random_state
         )
 
         if self.reverse_colors:
@@ -204,6 +218,7 @@ class Wordcloud:
         wc.generate_from_frequencies(freq)
         # Words placed in the image with their counts, most frequent first
         self.shown_words = [(placed[0][0], freq[placed[0][0]]) for placed in wc.layout_]
+        self.word_boxes = [] if no_words else self._boxes_of_placed_words(wc)
         # Guardar la imagen en la ruta seleccionada. Save the image to the selected path
         if save_filepath:
             wc.to_file(save_filepath)
@@ -217,7 +232,21 @@ class Wordcloud:
 
     # ---------------- helper methods ----------------
 
-    def _clean_text(self, fulltext: str) -> str:
+    @staticmethod
+    def _boxes_of_placed_words(wc):
+        """Place of each word in the image as (word, x0, y0, x1, y1), in pixels."""
+
+        boxes = []
+        for (word, _share), font_size, position, orientation, _colour in wc.layout_:
+            font = ImageFont.TransposedFont(ImageFont.truetype(str(wc.font_path), int(font_size * wc.scale)),
+                                            orientation=orientation)
+            left, top, right, bottom = font.getbbox(word)
+            x, y = int(position[1] * wc.scale), int(position[0] * wc.scale)
+            boxes.append((word, x + left, y + top, x + right, y + bottom))
+        return boxes
+
+    @staticmethod
+    def clean_text(fulltext: str) -> str:
         """Remove most punctuation except apostrophe; convert to lowercase."""
         chars = []
         for ch in fulltext:
